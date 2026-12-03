@@ -7,18 +7,44 @@
 // - Live In-Browser WebGPU Compute Exact-BVH SDF Baker (pack2x16float -> r16float 3D texture)
 
 import { bakeSDFOnGPU } from './webgpu-bake.js';
+import {
+  computeTightVoxelAABB,
+  computeTightBrickAABBs,
+  buildTightBrickBVH,
+  parseBrickMap,
+  buildBrickBVHFromMap,
+  shouldUseBrickBVH,
+  BRICK_BVH_WGSL,
+} from './sdf-bricks.js';
 import { REFL_TRACE_WGSL, REFL_FILTER_WGSL } from './webgpu-refl.js';
+import { TRACE_WGSL, RSM_WGSL } from './webgpu-trace.js';
 
-export { bakeSDFOnGPU };
+export {
+  bakeSDFOnGPU,
+  computeTightVoxelAABB,
+  computeTightBrickAABBs,
+  buildTightBrickBVH,
+  parseBrickMap,
+  buildBrickBVHFromMap,
+  shouldUseBrickBVH,
+  BRICK_BVH_WGSL,
+};
 
 export const WEBGPU_QUALITY_PRESETS = {
-  very_low:  { label: 'Very Low (Mobile)',  rays: 1, maxSamples: 32,  denoisePasses: 1, giSteps: 8,  giMaxDist: 6.0,  shadowSteps: 24, multiBounce: false, reflEnabled: false, reflChecker: true,  reflUseBvh: false, reflSteps: 12, reflRoughCut: 0.24 },
-  low:       { label: 'Low (Performance)',  rays: 1, maxSamples: 48,  denoisePasses: 1, giSteps: 10, giMaxDist: 6.8,  shadowSteps: 28, multiBounce: false, reflEnabled: true,  reflChecker: true,  reflUseBvh: false, reflSteps: 14, reflRoughCut: 0.28 },
-  medium:    { label: 'Medium (Balanced)',  rays: 1, maxSamples: 64,  denoisePasses: 2, giSteps: 12, giMaxDist: 7.5,  shadowSteps: 36, multiBounce: true,  reflEnabled: true,  reflChecker: true,  reflUseBvh: true,  reflSteps: 18, reflRoughCut: 0.38 },
+  very_low:  { label: 'Very Low (Mobile)',  rays: 1, maxSamples: 32,  denoisePasses: 1, giSteps: 8,  giMaxDist: 8.5,  shadowSteps: 24, multiBounce: false, reflEnabled: false, reflChecker: true,  reflUseBvh: false, reflSteps: 12, reflRoughCut: 0.24 },
+  low:       { label: 'Low (Performance)',  rays: 1, maxSamples: 48,  denoisePasses: 1, giSteps: 10, giMaxDist: 8.5,  shadowSteps: 28, multiBounce: false, reflEnabled: true,  reflChecker: true,  reflUseBvh: false, reflSteps: 14, reflRoughCut: 0.28 },
+  medium:    { label: 'Medium (Balanced)',  rays: 1, maxSamples: 64,  denoisePasses: 2, giSteps: 12, giMaxDist: 8.5,  shadowSteps: 36, multiBounce: true,  reflEnabled: true,  reflChecker: true,  reflUseBvh: true,  reflSteps: 18, reflRoughCut: 0.38 },
   high:      { label: 'High (Default)',     rays: 2, maxSamples: 128, denoisePasses: 3, giSteps: 14, giMaxDist: 8.5,  shadowSteps: 44, multiBounce: true,  reflEnabled: true,  reflChecker: true,  reflUseBvh: true,  reflSteps: 22, reflRoughCut: 0.45 },
-  very_high: { label: 'Very High',          rays: 3, maxSamples: 160, denoisePasses: 3, giSteps: 16, giMaxDist: 9.2,  shadowSteps: 52, multiBounce: true,  reflEnabled: true,  reflChecker: false, reflUseBvh: true,  reflSteps: 26, reflRoughCut: 0.55 },
-  ultra:     { label: 'Ultra (Reference)',  rays: 4, maxSamples: 224, denoisePasses: 3, giSteps: 20, giMaxDist: 10.0, shadowSteps: 64, multiBounce: true,  reflEnabled: true,  reflChecker: false, reflUseBvh: true,  reflSteps: 32, reflRoughCut: 0.65 },
+  very_high: { label: 'Very High',          rays: 3, maxSamples: 160, denoisePasses: 3, giSteps: 16, giMaxDist: 8.5,  shadowSteps: 52, multiBounce: true,  reflEnabled: true,  reflChecker: false, reflUseBvh: true,  reflSteps: 26, reflRoughCut: 0.55 },
+  ultra:     { label: 'Ultra (Reference)',  rays: 4, maxSamples: 224, denoisePasses: 3, giSteps: 20, giMaxDist: 8.5, shadowSteps: 64, multiBounce: true,  reflEnabled: true,  reflChecker: false, reflUseBvh: true,  reflSteps: 32, reflRoughCut: 0.65 },
 };
+
+// Sun depth map (hard, exact sun visibility at bounce hits) and reflective shadow map (pool of
+// equal-flux virtual point lights for the importance-sampled sun bounce).
+const SHADOW_RES = 2048;
+const RSM_RES = 256;
+const RIS_CANDIDATES = 8;
+const MARCH_MAX_ITER = 48;
 
 const HASH_SLOTS = 262144; // 2^18 entries x 28 B = 7.0 MiB
 const HASH_MASK = HASH_SLOTS - 1;
@@ -328,705 +354,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicStore(&hashTable[idx].giB, (bOld * targetCnt) / cnt);
     atomicStore(&hashTable[idx].count, targetCnt);
   }
-}
-`;
-
-const TRACE_WGSL = /* wgsl */`
-struct TraceU {
-  viewProj: mat4x4<f32>,
-  sdfMin: vec4<f32>,
-  sdfInvSpan: vec4<f32>,
-  gridMinSize: vec4<f32>,   // xyz=gridMin, w=gridSize
-  gridDimsRange: vec4<f32>, // xyz=gridDims, w=contactRange
-  sunDirScale: vec4<f32>,   // xyz=sunDir, w=radScale
-  emissivePos: vec4<f32>,   // xyz=pos, w=radius
-  emissiveCol: vec4<f32>,   // rgb=col, w=giMaxDist
-  params: vec4<f32>,        // x=W, y=H, z=frame, w=contactBias
-  flags: vec4<u32>,         // x=rays, y=maxSamples, z=useGI(0/1), w=useHash(0/1)
-  extra: vec4<u32>,         // x=shadowSteps, y=tableMask, z=flags(bit0=reuse,bit1=traceSh,bit2=multiBounce,bits8..15=giSteps), w=bvhNodeCount
-  rootMin: vec4<f32>,
-  rootSpan: vec4<f32>,
-  dynPosRad: array<vec4<f32>, 4>,
-  dynColRough: array<vec4<f32>, 4>,
-};
-
-struct HashEntry {
-  key: atomic<u32>,
-  aoSum: atomic<u32>,
-  giR: atomic<u32>,
-  giG: atomic<u32>,
-  giB: atomic<u32>,
-  count: atomic<u32>,
-  lastFrame: atomic<u32>,
-};
-
-struct HitRec {
-  posDist: vec4<f32>, // xyz=hitPos, w=hitDist (-1 if miss)
-  norValid: vec4<f32>,// xyz=hitNormal, w=1 if valid hit
-  radVis: vec4<f32>,  // rgb=hitRad, w=rayVis
-};
-
-@group(0) @binding(0) var<uniform> u: TraceU;
-@group(0) @binding(1) var gPosDepth: texture_2d<f32>;
-@group(0) @binding(2) var gNormal: texture_2d<f32>;
-@group(0) @binding(3) var sdfTex: texture_3d<f32>;
-@group(0) @binding(4) var radVol: texture_3d<f32>;
-@group(0) @binding(5) var linSamp: sampler;
-@group(0) @binding(6) var<storage, read> bvhNodes: array<vec4<u32>>;
-@group(0) @binding(7) var<storage, read> bvhTris: array<vec4<f32>>;
-@group(0) @binding(8) var<storage, read> bvhGrid: array<vec2<u32>>;
-@group(0) @binding(9) var<storage, read_write> hashTable: array<HashEntry>;
-@group(0) @binding(10) var outAOGI: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(11) var outMeta: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(12) var<storage, read_write> stats: array<atomic<u32>>;
-@group(0) @binding(13) var gAlbedoRough: texture_2d<f32>;
-@group(0) @binding(14) var prevHistMeta: texture_2d<f32>;
-
-var<workgroup> sharedHits: array<HitRec, 64>;
-
-fn ign(q: vec2<f32>) -> f32 {
-  return fract(52.9829189 * fract(dot(q, vec2<f32>(0.06711056, 0.00583715))));
-}
-
-fn vdc2(bits_in: u32) -> f32 {
-  var b = bits_in;
-  b = (b << 16u) | (b >> 16u);
-  b = ((b & 0x55555555u) << 1u) | ((b & 0xAAAAAAAAu) >> 1u);
-  b = ((b & 0x33333333u) << 2u) | ((b & 0xCCCCCCCCu) >> 2u);
-  b = ((b & 0x0F0F0F0Fu) << 4u) | ((b & 0xF0F0F0F0u) >> 4u);
-  b = ((b & 0x00FF00FFu) << 8u) | ((b & 0xFF00FF00u) >> 8u);
-  return f32(b) * 2.3283064365386963e-10;
-}
-
-fn vdc3(n_in: u32) -> f32 {
-  var n = n_in;
-  var f = 1.0;
-  var r = 0.0;
-  for (var j = 0u; j < 6u; j++) {
-    f /= 3.0;
-    r += f * f32(n % 3u);
-    n /= 3u;
-  }
-  return r;
-}
-
-fn pcg(v_in: u32) -> u32 {
-  var state = v_in * 747796405u + 2891336453u;
-  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
-fn hashCell(cx: i32, cy: i32, cz: i32, nCode: u32, lod: u32) -> vec2<u32> {
-  let ux = bitcast<u32>(cx);
-  let uy = bitcast<u32>(cy);
-  let uz = bitcast<u32>(cz);
-  let h1 = pcg(ux ^ pcg(uy ^ pcg(uz ^ pcg((nCode << 5u) | lod))));
-  var h2 = pcg(uz ^ pcg(ux ^ pcg(uy ^ pcg(((lod << 12u) | nCode) ^ 0x9e3779b9u))));
-  if (h2 == 0u) { h2 = 1u; }
-  return vec2<u32>(h1, h2);
-}
-
-fn sampleSDF(p: vec3<f32>) -> f32 {
-  let uv = (p - u.sdfMin.xyz) * u.sdfInvSpan.xyz;
-  var d = 1e4;
-  if (all(uv >= vec3<f32>(0.0)) && all(uv <= vec3<f32>(1.0))) {
-    d = textureSampleLevel(sdfTex, linSamp, uv, 0.0).r;
-  }
-  if ((u.extra.z & 8u) != 0u) {
-    for (var i = 0u; i < 4u; i++) {
-      let pr = u.dynPosRad[i];
-      if (pr.w > 0.0) {
-        d = min(d, length(p - pr.xyz) - pr.w);
-      }
-    }
-  }
-  return d;
-}
-
-fn evalDynSphereRad(p: vec3<f32>) -> vec4<f32> {
-  if ((u.extra.z & 8u) == 0u) { return vec4<f32>(0.0); }
-  for (var i = 0u; i < 4u; i++) {
-    let pr = u.dynPosRad[i];
-    if (pr.w > 0.0) {
-      let rel = p - pr.xyz;
-      let dist = length(rel);
-      if (abs(dist - pr.w) < 0.07) {
-        let hn = rel / max(dist, 1e-4);
-        let alb = u.dynColRough[i].rgb;
-        let sDir = normalize(u.sunDirScale.xyz);
-        let ndl = max(0.0, dot(hn, sDir));
-        let skyF = 0.42 + 0.32 * max(0.0, hn.z);
-        var rad = alb * (vec3<f32>(3.10, 2.90, 2.55) * ndl + vec3<f32>(0.56, 0.64, 0.76) * skyF);
-        return vec4<f32>(rad, 1.0);
-      }
-    }
-  }
-  return vec4<f32>(0.0);
-}
-
-fn sampleRad(p: vec3<f32>) -> vec3<f32> {
-  let uv = (p - u.sdfMin.xyz) * u.sdfInvSpan.xyz;
-  if (any(uv < vec3<f32>(0.0)) || any(uv > vec3<f32>(1.0))) { return vec3<f32>(0.0); }
-  return textureSampleLevel(radVol, linSamp, uv, 0.0).rgb * u.sunDirScale.w;
-}
-
-// Hybrid Screen-Space + World radVol Diffuse GI Hit Evaluation:
-// Projects bounce hitP into the half-res G-buffer for sub-centimeter triangle-sharp albedo, normal,
-// sun shadow & emissive orb radiance (zero 11cm voxel light leak!), falling back seamlessly to
-// 360-deg world-space radVol for off-screen, back-facing, or occluded hits!
-fn evalGIHitRadiance(hitP: vec3<f32>, rayDir: vec3<f32>) -> vec3<f32> {
-  let dynR = evalDynSphereRad(hitP);
-  if (dynR.a > 0.5) { return dynR.rgb; }
-  let clip = u.viewProj * vec4<f32>(hitP, 1.0);
-  if (clip.w > 0.1 && u.params.z > 0.5) {
-    let ndc = clip.xy / clip.w;
-    if (abs(ndc.x) < 0.99 && abs(ndc.y) < 0.99) {
-      let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-      let iq = clamp(vec2<i32>(uv * u.params.xy), vec2<i32>(0), vec2<i32>(u.params.xy) - 1);
-      let gpd = textureLoad(gPosDepth, iq, 0);
-      let gnr = textureLoad(gNormal, iq, 0);
-      if (gpd.w > 0.0 && gnr.w > 0.5 && length(gpd.xyz - hitP) < 0.12) {
-        let hn = normalize(gnr.xyz);
-        if (dot(hn, -rayDir) > 0.02) {
-          let halb = textureLoad(gAlbedoRough, iq, 0).rgb;
-          let mt = textureLoad(prevHistMeta, iq, 0);
-          let sDir = normalize(u.sunDirScale.xyz);
-          let ndl = max(0.0, dot(hn, sDir));
-          let sunSh = clamp(mt.x, 0.0, 1.0);
-          let skyF = 0.42 + 0.32 * max(0.0, hn.z);
-          var rad = halb * (vec3<f32>(3.10, 2.90, 2.55) * ndl * sunSh + vec3<f32>(0.56, 0.64, 0.76) * skyF);
-          if (dot(u.emissiveCol.rgb, u.emissiveCol.rgb) > 1e-4) {
-            let toO = u.emissivePos.xyz - hitP;
-            let d2 = dot(toO, toO);
-            let dist = sqrt(d2);
-            let ndlO = max(0.0, dot(hn, toO / max(dist, 1e-4)));
-            if (ndlO > 0.001 && dist < 7.0) {
-              rad += halb * u.emissiveCol.rgb * (2.8 * ndlO * clamp(mt.y, 0.0, 1.0) / (0.32 + d2));
-            }
-          }
-          // When multi-bounce is enabled, blend in 2nd-bounce energy from radVolB
-          if ((u.extra.z & 4u) != 0u) {
-            rad = max(rad, sampleRad(hitP));
-          }
-          return max(rad, vec3<f32>(0.0));
-        }
-      }
-    }
-  }
-  return sampleRad(hitP);
-}
-
-fn boxHit(nd: vec4<u32>, qInv: vec3<f32>, qOff: vec3<f32>, tMax: f32) -> f32 {
-  let lo = vec3<f32>(f32(nd.x & 0xFFFFu), f32(nd.x >> 16u), f32(nd.y & 0xFFFFu));
-  let hi = vec3<f32>(f32(nd.y >> 16u), f32(nd.z & 0xFFFFu), f32(nd.z >> 16u));
-  let a = lo * qInv + qOff;
-  let b = hi * qInv + qOff;
-  let nearT = min(a, b);
-  let farT = max(a, b);
-  let t0 = max(0.0, max(nearT.x, max(nearT.y, nearT.z)));
-  let t1 = min(tMax, min(farT.x, min(farT.y, farT.z)));
-  return select(-1.0, t0, t1 >= t0);
-}
-
-fn testLeafHit(leafMeta: u32, origin: vec3<f32>, w: vec3<f32>, bestT: ptr<function, f32>, bestN: ptr<function, vec3<f32>>) -> bool {
-  let first = (leafMeta & 0x7FFFFFFFu) >> 3u;
-  let count = leafMeta & 7u;
-  var hit = false;
-  for (var j = 0u; j < 7u; j++) {
-    if (j >= count) { break; }
-    let tri = (first + j) * 3u;
-    let v0 = bvhTris[tri].xyz;
-    let e1 = bvhTris[tri + 1u].xyz;
-    let e2 = bvhTris[tri + 2u].xyz;
-    let h = cross(w, e2);
-    let det = dot(e1, h);
-    if (abs(det) < 1e-10) { continue; }
-    let invDet = 1.0 / det;
-    let s = origin - v0;
-    let uu = dot(s, h) * invDet;
-    if (uu < 0.0 || uu > 1.0) { continue; }
-    let q = cross(s, e1);
-    let vv = dot(w, q) * invDet;
-    if (vv < 0.0 || uu + vv > 1.0) { continue; }
-    let dist = dot(e2, q) * invDet;
-    if (dist > 0.0 && dist < *bestT) {
-      *bestT = dist;
-      *bestN = cross(e1, e2);
-      hit = true;
-    }
-  }
-  return hit;
-}
-
-fn bvhContactHit(origin: vec3<f32>, w: vec3<f32>, root: u32, cnt: u32, qMin: vec3<f32>, qScale: vec3<f32>, bestT: ptr<function, f32>, bestN: ptr<function, vec3<f32>>) -> bool {
-  *bestT = u.gridDimsRange.w;
-  if (cnt == 0u) { return false; }
-  let inv = vec3<f32>(1.0) / vec3<f32>(
-    select(w.x, 1e-12, abs(w.x) < 1e-12),
-    select(w.y, 1e-12, abs(w.y) < 1e-12),
-    select(w.z, 1e-12, abs(w.z) < 1e-12)
-  );
-  let qInv = qScale * inv;
-  let qOff = (qMin - origin) * inv;
-  if (cnt == 1u) {
-    let nd = bvhNodes[root];
-    if (boxHit(nd, qInv, qOff, *bestT) < 0.0) { return false; }
-    return testLeafHit(nd.w, origin, w, bestT, bestN);
-  }
-  var anyHit = false;
-  var stack: array<u32, 16>;
-  var sp = 0u;
-  var pair = root;
-  for (var visit = 0u; visit < 512u; visit++) {
-    let ndL = bvhNodes[pair];
-    let ndR = bvhNodes[pair + 1u];
-    let tL = boxHit(ndL, qInv, qOff, *bestT);
-    let tR = boxHit(ndR, qInv, qOff, *bestT);
-    var hitL = tL >= 0.0 && tL < *bestT;
-    var hitR = tR >= 0.0 && tR < *bestT;
-    if (hitL && (ndL.w & 0x80000000u) != 0u) {
-      if (testLeafHit(ndL.w, origin, w, bestT, bestN)) { anyHit = true; }
-      hitL = false;
-    }
-    if (hitR && (ndR.w & 0x80000000u) != 0u) {
-      if (testLeafHit(ndR.w, origin, w, bestT, bestN)) { anyHit = true; }
-      hitR = false;
-    }
-    if (hitL && hitR) {
-      if (tL <= tR) {
-        if (sp < 16u) { stack[sp] = ndR.w; sp += 1u; }
-        pair = ndL.w;
-      } else {
-        if (sp < 16u) { stack[sp] = ndL.w; sp += 1u; }
-        pair = ndR.w;
-      }
-      continue;
-    }
-    if (hitL) { pair = ndL.w; continue; }
-    if (hitR) { pair = ndR.w; continue; }
-    if (sp == 0u) { break; }
-    sp -= 1u;
-    pair = stack[sp];
-  }
-  return anyHit;
-}
-
-fn sdfSunShadow(pos: vec3<f32>, nor: vec3<f32>, sDir: vec3<f32>, px: vec2<f32>, frame: u32) -> f32 {
-  let ndl = dot(nor, sDir);
-  if (ndl <= 0.001) { return 0.0; }
-  // Stochastic 1.6-deg solar disk jitter + initial step phase jitter:
-  // eliminates 100% of deterministic SDF step/voxel contour bands when temporally accumulated!
-  let ax = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sDir.x) < 0.9);
-  let st = normalize(cross(sDir, ax));
-  let sb = cross(sDir, st);
-  let u1 = fract(ign(px + vec2<f32>(19.0, 73.0)) + vdc2(frame));
-  let u2 = fract(ign(px + vec2<f32>(53.0, 11.0)) + vdc3(frame));
-  let rad = 0.028 * sqrt(u1);
-  let ang = 6.2831853 * u2;
-  let dir = normalize(sDir + st * (rad * cos(ang)) + sb * (rad * sin(ang)));
-  let ro = pos + nor * 0.028 + dir * 0.015;
-  var t = 0.012 + 0.055 * fract(ign(px + vec2<f32>(7.0, 41.0)) + vdc2(frame + 17u));
-  var res = 1.0;
-  let steps = max(u.extra.x, 28u);
-  for (var s = 0u; s < steps; s++) {
-    let d = sampleSDF(ro + dir * t);
-    if (d > 100.0) { break; }
-    let tol = min(0.010, 0.20 * t * max(ndl, 0.15));
-    let dc = d - tol;
-    if (dc <= 0.0) { return 0.0; }
-    res = min(res, 10.0 * dc / t);
-    if (res < 0.01) { return 0.0; }
-    t += max(d * 0.72, 0.018);
-    if (t > 10.5) { break; }
-  }
-  res = clamp(res, 0.0, 1.0);
-  return res * res * (3.0 - 2.0 * res);
-}
-
-fn sdfPointShadow(pos: vec3<f32>, nor: vec3<f32>, lp: vec3<f32>, rLim: f32, px: vec2<f32>, frame: u32) -> f32 {
-  // Stochastic spherical area-light jitter across the orb's disk + initial step phase jitter:
-  // produces true band-free soft spherical area shadows even when the orb is right next to a wall.
-  let u1 = fract(ign(px + vec2<f32>(31.0, 67.0)) + vdc2(frame + 5u));
-  let u2 = fract(ign(px + vec2<f32>(71.0, 29.0)) + vdc3(frame + 5u));
-  let zJ = 1.0 - 2.0 * u1;
-  let rJ = sqrt(max(0.0, 1.0 - zJ * zJ));
-  let phiJ = 6.2831853 * u2;
-  let jitteredLP = lp + vec3<f32>(rJ * cos(phiJ), rJ * sin(phiJ), zJ) * (rLim * 0.72);
-  let toL = jitteredLP - pos;
-  let dist = length(toL);
-  if (dist < rLim + 0.03 || dist > 7.5) { return 1.0; }
-  let lDir = toL / dist;
-  if (dot(nor, lDir) <= 0.001) { return 0.0; }
-  let ro = pos + nor * 0.025 + lDir * 0.012;
-  var t = 0.012 + 0.045 * fract(ign(px + vec2<f32>(13.0, 47.0)) + vdc2(frame + 23u));
-  let tMax = dist - rLim * 0.35 - 0.02;
-  var res = 1.0;
-  for (var s = 0u; s < 36u; s++) {
-    let d = sampleSDF(ro + lDir * t);
-    if (d < 0.008) { return 0.0; }
-    res = min(res, 7.0 * d / t);
-    if (res < 0.01) { return 0.0; }
-    t += max(d * 0.72, 0.016);
-    if (t > tMax) { break; }
-  }
-  res = clamp(res, 0.0, 1.0);
-  return res * res * (3.0 - 2.0 * res);
-}
-
-@compute @workgroup_size(8, 8)
-fn main(
-  @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(local_invocation_index) lidx: u32
-) {
-  let W = u32(u.params.x);
-  let H = u32(u.params.y);
-  let validPx = gid.x < W && gid.y < H;
-
-  // Initialize workgroup shared slot
-  sharedHits[lidx] = HitRec(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-
-  var p = vec3<f32>(0.0);
-  var n = vec3<f32>(0.0, 0.0, 1.0);
-  var viewDepth = 0.0;
-  var isSurf = false;
-
-  if (validPx) {
-    let pd = textureLoad(gPosDepth, vec2<i32>(gid.xy), 0);
-    let gn = textureLoad(gNormal, vec2<i32>(gid.xy), 0);
-    viewDepth = pd.w;
-    if (viewDepth > 0.0 && gn.w > 0.5) {
-      p = pd.xyz;
-      n = normalize(gn.xyz);
-      isSurf = true;
-    }
-  }
-
-  let frame = u32(u.params.z);
-  let px = vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5);
-  let useGI = u.flags.z != 0u;
-  let useHash = u.flags.w != 0u;
-  let maxSamples = u.flags.y;
-  let tableMask = u.extra.y;
-
-  // 1) SHaRC World-Space Spatial Hash lookup (distance-LOD + tangent-plane jitter)
-  var slotFound = 0xFFFFFFFFu;
-  var cacheHit = false;
-  var cachedAO = 1.0;
-  var cachedGI = vec3<f32>(0.0);
-  var cachedCount = 0u;
-
-  if (isSurf && useHash) {
-    let lod = u32(clamp(floor(log2(max(viewDepth * 0.25, 0.5))), 0.0, 4.0));
-    let cellSize = 0.028 * exp2(f32(lod));
-    let ax = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.x) < 0.9);
-    let tang = normalize(cross(n, ax));
-    let bitang = cross(n, tang);
-    let jx = (fract(ign(px + vec2<f32>(11.0, 23.0)) + vdc2(frame)) - 0.5) * cellSize;
-    let jy = (fract(ign(px + vec2<f32>(41.0, 7.0)) + vdc3(frame)) - 0.5) * cellSize;
-    let pj = p + tang * jx + bitang * jy;
-    let cx = i32(floor(pj.x / cellSize));
-    let cy = i32(floor(pj.y / cellSize));
-    let cz = i32(floor(pj.z / cellSize));
-    let nxQ = u32(clamp(floor((n.x * 0.5 + 0.5) * 3.99), 0.0, 3.0));
-    let nyQ = u32(clamp(floor((n.y * 0.5 + 0.5) * 3.99), 0.0, 3.0));
-    let nzQ = u32(clamp(floor((n.z * 0.5 + 0.5) * 3.99), 0.0, 3.0));
-    let nCode = nxQ | (nyQ << 2u) | (nzQ << 4u);
-    let h = hashCell(cx, cy, cz, nCode, lod);
-    let baseSlot = h.x & tableMask;
-    let key = h.y;
-
-    for (var probe = 0u; probe < 12u; probe++) {
-      let sIdx = (baseSlot + probe) & tableMask;
-      let existing = atomicLoad(&hashTable[sIdx].key);
-      if (existing == key) {
-        slotFound = sIdx;
-        cachedCount = atomicLoad(&hashTable[sIdx].count);
-        atomicStore(&hashTable[sIdx].lastFrame, frame);
-        if (cachedCount > 0u) {
-          let invC = 1.0 / (f32(cachedCount) * 65535.0);
-          cachedAO = clamp(f32(atomicLoad(&hashTable[sIdx].aoSum)) * invC, 0.0, 1.0);
-          cachedGI = vec3<f32>(
-            f32(atomicLoad(&hashTable[sIdx].giR)),
-            f32(atomicLoad(&hashTable[sIdx].giG)),
-            f32(atomicLoad(&hashTable[sIdx].giB))
-          ) * (u.sunDirScale.w * invC);
-          if (cachedCount >= maxSamples) { cacheHit = true; }
-        }
-        break;
-      }
-      if (existing == 0u) {
-        let res = atomicCompareExchangeWeak(&hashTable[sIdx].key, 0u, key);
-        if (res.exchanged || res.old_value == key) {
-          slotFound = sIdx;
-          if (res.exchanged) {
-            atomicStore(&hashTable[sIdx].aoSum, 0u);
-            atomicStore(&hashTable[sIdx].giR, 0u);
-            atomicStore(&hashTable[sIdx].giG, 0u);
-            atomicStore(&hashTable[sIdx].giB, 0u);
-            atomicStore(&hashTable[sIdx].count, 0u);
-            atomicStore(&hashTable[sIdx].lastFrame, frame);
-          }
-          break;
-        }
-      }
-    }
-  }
-
-  // 2) Trace AO + 1-Bounce/Multi-Bounce GI if not converged in SHaRC cache
-  var tracedAO = cachedAO;
-  var tracedGI = cachedGI;
-  var avgHitDist = 1.12;
-  let needTrace = isSurf && !cacheHit;
-
-  if (needTrace) {
-    let nd = u.flags.x;
-    let ax = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.x) < 0.9);
-    let tVec = normalize(cross(n, ax));
-    let bVec = cross(n, tVec);
-    let su = ign(px);
-    let sp = ign(px + vec2<f32>(37.0, 17.0));
-    let fu = fract(su + vdc2(frame));
-    let phiBase = 6.2831853 * fract(sp + vdc3(frame));
-
-    let cRange = u.gridDimsRange.w;
-    let origin = p + n * u.params.w;
-
-    // 1-Lipschitz empty-sphere skip
-    var minCosClear = 2.0;
-    let dClear2 = sampleSDF(p + n * (2.0 * cRange));
-    if (dClear2 >= 2.0 * cRange - 0.004 && dClear2 < 1e3) {
-      minCosClear = 0.25;
-    } else {
-      let dClear1 = sampleSDF(p + n * cRange);
-      if (dClear1 >= cRange - 0.003 && dClear1 < 1e3) { minCosClear = 0.5; }
-    }
-
-    // Hoisted 3D contact grid lookup (direct storage buffer)
-    var cellRoot = 0u;
-    var cellCnt = 0u;
-    var cellQMin = u.rootMin.xyz;
-    var cellQScale = u.rootSpan.xyz * (1.0 / 65535.0);
-    let gSize = u.gridMinSize.w;
-    if (gSize > 0.0) {
-      let gDims = vec3<i32>(u.gridDimsRange.xyz);
-      let cell = vec3<i32>(floor((p - u.gridMinSize.xyz) / gSize));
-      if (all(cell >= vec3<i32>(0)) && all(cell < gDims)) {
-        let cid = u32((cell.z * gDims.y + cell.y) * gDims.x + cell.x);
-        let bnd = bvhGrid[cid];
-        cellRoot = bnd.x;
-        cellCnt = bnd.y;
-        cellQMin = u.gridMinSize.xyz + vec3<f32>(cell) * gSize - vec3<f32>(cRange + abs(u.params.w));
-        cellQScale = vec3<f32>((gSize + 2.0 * (cRange + abs(u.params.w))) * (1.0 / 65535.0));
-      }
-    } else {
-      cellCnt = u.extra.w;
-    }
-
-    var visSum = 0.0;
-    var giSum = vec3<f32>(0.0);
-    var hitDistSum = 0.0;
-    var bestShare = HitRec(vec4<f32>(0.0, 0.0, 0.0, -1.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-
-    for (var i = 0u; i < 4u; i++) {
-      if (i >= nd) { break; }
-      let uu = clamp((f32(i) + fu) / f32(nd), 1e-4, 0.9999);
-      let phi = phiBase + f32(i) * (6.2831853 / f32(nd));
-      let cosn = sqrt(1.0 - uu);
-      let sinT = sqrt(uu);
-      let w = tVec * (sinT * cos(phi)) + bVec * (sinT * sin(phi)) + n * cosn;
-
-      var tHit = cRange;
-      var hitN = vec3<f32>(0.0);
-      var blocked = false;
-      if (cosn < minCosClear) {
-        blocked = bvhContactHit(origin, w, cellRoot, cellCnt, cellQMin, cellQScale, &tHit, &hitN);
-      }
-
-      var v = 1.0;
-      var rad = vec3<f32>(0.0);
-      var rayHitT = u.emissiveCol.w;
-
-      if (blocked) {
-        v = 0.0;
-        rayHitT = tHit;
-        if (useGI) {
-          let nl = length(hitN);
-          if (nl > 1e-8) {
-            let hn = hitN / nl;
-            if (dot(hn, -w) > 0.0) {
-              rad = evalGIHitRadiance(origin + w * tHit, w);
-              if (tHit < 0.15) {
-                let sDir = normalize(u.sunDirScale.xyz);
-                let hitNdl = max(0.0, dot(hn, sDir));
-                rad *= mix(0.28 + 0.72 * smoothstep(0.0, 0.16, hitNdl), 1.0, smoothstep(0.04, 0.15, tHit));
-              }
-              if (i == 0u) {
-                bestShare = HitRec(vec4<f32>(origin + w * tHit, tHit), vec4<f32>(hn, 1.0), vec4<f32>(rad, 0.0));
-              }
-            }
-          }
-        } else if (i == 0u) {
-          let hn = select(vec3<f32>(0.0, 0.0, 1.0), normalize(hitN), length(hitN) > 1e-8);
-          bestShare = HitRec(vec4<f32>(origin + w * tHit, tHit), vec4<f32>(hn, 1.0), vec4<f32>(0.0));
-        }
-      } else {
-        var s = cRange;
-        var minD = 1e4;
-        var tMinD = cRange;
-        for (var k = 0u; k < 16u; k++) {
-          let d = sampleSDF(p + w * s);
-          if (d < minD) { minD = d; tMinD = s; }
-          let e = max(min(0.025, 0.1 * s * cosn), 1e-6);
-          v = min(v, clamp((d + e) / (4.0 * e), 0.0, 1.0));
-          if (v < 0.01) { break; }
-          s += max(d, 0.072);
-          if (s > 1.12) { break; }
-        }
-        if (useGI) {
-          if (v < 0.5) {
-            rayHitT = tMinD;
-            rad = evalGIHitRadiance(p + w * tMinD, w);
-          } else {
-            var sg = max(s, 1.12);
-            var hitFar = false;
-            let giMaxSteps = max(u.extra.z >> 8u, 8u);
-            for (var k = 0u; k < giMaxSteps; k++) {
-              let d = sampleSDF(p + w * sg);
-              if (d > 100.0) { break; }
-              if (d < 0.045) {
-                rayHitT = sg;
-                rad = evalGIHitRadiance(p + w * sg, w);
-                hitFar = true;
-                break;
-              }
-              sg += select(max(d, 0.08), d * 1.15, d > 0.30);
-              if (sg > u.emissiveCol.w) { break; }
-            }
-            if (!hitFar) {
-              // Subtle skylight contribution on open ceiling hits
-              rad = vec3<f32>(0.18, 0.22, 0.28) * max(0.0, w.z);
-            }
-          }
-          if (i == 0u && rayHitT < u.emissiveCol.w * 0.95) {
-            bestShare = HitRec(vec4<f32>(p + w * rayHitT, rayHitT), vec4<f32>(-w, 1.0), vec4<f32>(rad, v));
-          }
-        } else if (i == 0u && v < 0.5) {
-          bestShare = HitRec(vec4<f32>(p + w * tMinD, tMinD), vec4<f32>(-w, 1.0), vec4<f32>(0.0, 0.0, 0.0, v));
-        }
-      }
-      visSum += v;
-      giSum += rad;
-      hitDistSum += rayHitT;
-    }
-
-    sharedHits[lidx] = bestShare;
-    tracedAO = visSum / f32(nd);
-    tracedGI = giSum / f32(nd);
-    avgHitDist = hitDistSum / f32(nd);
-  }
-
-  // 3) ReSTIR-GI 4-Neighbor Weighted Spatial Reservoir Reuse in 8x8 Workgroup Shared Memory
-  // Uses exact spatial Jacobian + midpoint SDF visibility validation so GI never leaks across thin walls!
-  workgroupBarrier();
-
-  if (needTrace && (u.extra.z & 1u) != 0u) {
-    let lx = lidx & 7u;
-    let ly = lidx >> 3u;
-    let peers = array<u32, 4>(
-      (ly << 3u) | (lx ^ 1u),
-      ((ly ^ 1u) << 3u) | lx,
-      (ly << 3u) | ((lx + 2u) & 7u),
-      (((ly + 2u) & 7u) << 3u) | lx
-    );
-    var reuseVis = 0.0;
-    var reuseGI = vec3<f32>(0.0);
-    var reuseW = 0.0;
-    for (var pi = 0u; pi < 4u; pi++) {
-      let hr = sharedHits[peers[pi]];
-      if (hr.norValid.w > 0.5 && hr.posDist.w > 0.02) {
-        let toH = hr.posDist.xyz - p;
-        let dH = length(toH);
-        if (dH > 0.04 && dH < u.emissiveCol.w) {
-          let wH = toH / dH;
-          let cosIn = dot(n, wH);
-          let cosOut = dot(hr.norValid.xyz, -wH);
-          if (cosIn > 0.06 && cosOut > 0.04) {
-            // Midpoint SDF visibility validation on immediate peers (prevents thin-wall light leaking at low cost)
-            var visOk = true;
-            if (pi < 2u) {
-              visOk = sampleSDF(p + wH * min(dH * 0.5, 0.45)) > -0.02;
-            }
-            if (visOk) {
-              // Exact ReSTIR-GI spatial Jacobian (clamped to suppress fireflies)
-              let jac = clamp((hr.posDist.w * hr.posDist.w) / max(dH * dH, 0.05), 0.25, 1.8);
-              let wt = clamp(cosIn * jac * 0.22, 0.0, 0.22);
-              if (dH <= 1.12) { reuseVis += hr.radVis.w * wt; } else { reuseVis += wt; }
-              reuseGI += hr.radVis.rgb * wt;
-              reuseW += wt;
-            }
-          }
-        }
-      }
-    }
-    if (reuseW > 0.01) {
-      tracedAO = (tracedAO + reuseVis) / (1.0 + reuseW);
-      tracedGI = (tracedGI + reuseGI) / (1.0 + reuseW);
-    }
-  }
-
-  // 4) Commit to SHaRC World-Space Spatial Hash Cache + output half-res targets
-  if (!validPx) { return; }
-  if (!isSurf) {
-    textureStore(outAOGI, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-    textureStore(outMeta, vec2<i32>(gid.xy), vec4<f32>(1.0, 1.0, 1.0, 0.0));
-    return;
-  }
-
-  var finalAO = tracedAO;
-  var finalGI = tracedGI;
-  var hitFlag = 0.0;
-
-  if (cacheHit) {
-    atomicAdd(&stats[1], 1u);
-    hitFlag = 1.0;
-  } else {
-    atomicAdd(&stats[0], 1u);
-    if (useHash && slotFound != 0xFFFFFFFFu) {
-      let addAO = u32(clamp(tracedAO, 0.0, 1.0) * 65535.0);
-      let invS = 65535.0 / u.sunDirScale.w;
-      let addR = u32(clamp(tracedGI.r * invS, 0.0, 65535.0));
-      let addG = u32(clamp(tracedGI.g * invS, 0.0, 65535.0));
-      let addB = u32(clamp(tracedGI.b * invS, 0.0, 65535.0));
-      let prevAO = atomicAdd(&hashTable[slotFound].aoSum, addAO);
-      let prevR = atomicAdd(&hashTable[slotFound].giR, addR);
-      let prevG = atomicAdd(&hashTable[slotFound].giG, addG);
-      let prevB = atomicAdd(&hashTable[slotFound].giB, addB);
-      let prevCnt = atomicAdd(&hashTable[slotFound].count, 1u);
-      atomicStore(&hashTable[slotFound].lastFrame, frame);
-      let newCnt = prevCnt + 1u;
-      let invN = 1.0 / (f32(newCnt) * 65535.0);
-      finalAO = clamp(f32(prevAO + addAO) * invN, 0.0, 1.0);
-      finalGI = vec3<f32>(f32(prevR + addR), f32(prevG + addG), f32(prevB + addB)) * (u.sunDirScale.w * invN);
-    }
-  }
-
-  // Half-res direct sun + orb shadows (skipped completely once static shadows have converged!)
-  var sunSh = -1.0;
-  var orbSh = -1.0;
-  let traceShadows = (u.extra.z & 2u) != 0u;
-  if (useGI && traceShadows) {
-    sunSh = sdfSunShadow(p, n, normalize(u.sunDirScale.xyz), px, frame);
-    if (dot(u.emissiveCol.rgb, u.emissiveCol.rgb) > 1e-4) {
-      orbSh = sdfPointShadow(p, n, u.emissivePos.xyz, u.emissivePos.w, px, frame);
-    } else {
-      orbSh = 1.0;
-    }
-  }
-
-  let normHit = clamp(avgHitDist / 4.0, 0.05, 1.0);
-  textureStore(outAOGI, vec2<i32>(gid.xy), vec4<f32>(finalGI, finalAO));
-  textureStore(outMeta, vec2<i32>(gid.xy), vec4<f32>(sunSh, orbSh, normHit, hitFlag));
 }
 `;
 
@@ -1817,12 +1144,21 @@ export class WebGPUFastSDFAO {
 
   _initPipelines() {
     const d = this.device;
+    // pos(3) nor(3) colRough(4) giAlbedo(3): giAlbedo is the diffuse-bounce albedo (it can differ from
+    // the shaded colour, e.g. a chrome override keeps the mesh's own diffuse albedo for bounce light).
     const vLayout = {
-      arrayStride: 40,
+      arrayStride: 52,
       attributes: [
         { shaderLocation: 0, offset: 0, format: 'float32x3' },
         { shaderLocation: 1, offset: 12, format: 'float32x3' },
         { shaderLocation: 2, offset: 24, format: 'float32x4' },
+      ],
+    };
+    const rsmVLayout = {
+      arrayStride: 52,
+      attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 40, format: 'float32x3' },
       ],
     };
 
@@ -1849,6 +1185,36 @@ export class WebGPUFastSDFAO {
       },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+    });
+
+    const rsmMod = d.createShaderModule({ code: RSM_WGSL });
+    const rsmDepth = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' };
+    const rsmTargets = [{ format: 'rgba8unorm' }, { format: 'rgba16float' }];
+    this.shadowPipe = d.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: rsmMod, entryPoint: 'vs', buffers: [rsmVLayout] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: rsmDepth,
+    });
+    this.shadowDynPipe = d.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: rsmMod, entryPoint: 'vsDyn', buffers: [dynVLayout] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: rsmDepth,
+    });
+    this.rsmPipe = d.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: rsmMod, entryPoint: 'vs', buffers: [rsmVLayout] },
+      fragment: { module: rsmMod, entryPoint: 'fs', targets: rsmTargets },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: rsmDepth,
+    });
+    this.rsmDynPipe = d.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: rsmMod, entryPoint: 'vsDyn', buffers: [dynVLayout] },
+      fragment: { module: rsmMod, entryPoint: 'fs', targets: rsmTargets },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: rsmDepth,
     });
 
     const relMod = d.createShaderModule({ code: RELIGHT_WGSL });
@@ -1907,6 +1273,7 @@ export class WebGPUFastSDFAO {
     this.orbBG = d.createBindGroup({ layout: this.orbPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.orbUBuf } }] });
 
     this.linSamp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
+    this.shadowSamp = d.createSampler({ compare: 'less-equal', magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   }
 
   _initSharedTargets() {
@@ -1941,7 +1308,7 @@ export class WebGPUFastSDFAO {
     this.camUBuf = d.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.relightUBuf = d.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.decayUBuf = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.traceUBuf = d.createBuffer({ size: 384, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.traceUBuf = d.createBuffer({ size: 544, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.reflUBuf = d.createBuffer({ size: 384, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.reflFiltUBuf = d.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.tempUBuf = d.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -1950,6 +1317,14 @@ export class WebGPUFastSDFAO {
     this.denoiseUBuf3 = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.compUBuf = d.createBuffer({ size: 304, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
+    this.shadowTex = mkTex(SHADOW_RES, SHADOW_RES, 'depth32float', rt);
+    this.rsmDepthTex = mkTex(RSM_RES, RSM_RES, 'depth32float', rt);
+    this.rsmAlbTex = mkTex(RSM_RES, RSM_RES, 'rgba8unorm', rt);
+    this.rsmNorTex = mkTex(RSM_RES, RSM_RES, 'rgba16float', rt);
+    this.rsmUBuf = d.createBuffer({ size: 208, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.sun = null;         // orthographic sun frame, rebuilt by _renderSunMaps()
+    this.seedShift = [0, 0]; // integer pixel shift of the per-pixel quasi-random rotation (benchmarks only)
+
     this.radVolA = d.createTexture({ size: RAD_DIMS, dimension: '3d', format: 'rgba8unorm', usage: rw });
     this.radVolB = d.createTexture({ size: RAD_DIMS, dimension: '3d', format: 'rgba8unorm', usage: rw });
 
@@ -1957,6 +1332,10 @@ export class WebGPUFastSDFAO {
       this.tsQuery = d.createQuerySet({ type: 'timestamp', count: 2 });
       this.tsResolve = d.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
       this.tsRead = d.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      // Per-stage profiling (gpu.profileStages = true): one timestamp pair per pass, see benchmark/profile_webgpu.py
+      this.pfQuery = d.createQuerySet({ type: 'timestamp', count: 32 });
+      this.pfResolve = d.createBuffer({ size: 256, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+      this.pfRead = d.createBuffer({ size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     }
     this._statsMapped = false;
     this._tsMapped = false;
@@ -1966,7 +1345,7 @@ export class WebGPUFastSDFAO {
     return bakeSDFOnGPU(this.device, globalBvh, opts);
   }
 
-  loadScene({ positions, normals, colors, roughness = null, indices, sdfHalf = null, sdfTex: gpuSdfTex = null, sdfDims, sdfMin, sdfSpan, bvh, contactRange = 0.24, useGI = true }) {
+  loadScene({ positions, normals, colors, giColors = null, roughness = null, indices, sdfHalf = null, sdfTex: gpuSdfTex = null, sdfDims, sdfMin, sdfSpan, bvh, contactRange = 0.24, useGI = true, brickMap = null, buildBrickBvh = false }) {
     const d = this.device;
     if (this.sceneRes) {
       this.sceneRes.vb.destroy();
@@ -1977,22 +1356,31 @@ export class WebGPUFastSDFAO {
       this.sceneRes.bvhNodes.destroy();
       this.sceneRes.bvhTris.destroy();
       this.sceneRes.bvhGrid.destroy();
+      if (this.sceneRes.brickBvh?.nodesBuf) this.sceneRes.brickBvh.nodesBuf.destroy();
     }
 
     const vCount = positions.length / 3;
-    const inter = new Float32Array(vCount * 10);
+    const gi = giColors || colors;
+    const VS = 13;
+    const inter = new Float32Array(vCount * VS);
+    let bLoX = Infinity, bLoY = Infinity, bLoZ = Infinity, bHiX = -Infinity, bHiY = -Infinity, bHiZ = -Infinity;
     for (let i = 0; i < vCount; i++) {
       const px = positions[i * 3], py = positions[i * 3 + 1], pz = positions[i * 3 + 2];
       const nx = normals[i * 3], ny = normals[i * 3 + 1], nz = normals[i * 3 + 2];
-      inter[i * 10]     = px;
-      inter[i * 10 + 1] = py;
-      inter[i * 10 + 2] = pz;
-      inter[i * 10 + 3] = nx;
-      inter[i * 10 + 4] = ny;
-      inter[i * 10 + 5] = nz;
-      inter[i * 10 + 6] = colors[i * 3];
-      inter[i * 10 + 7] = colors[i * 3 + 1];
-      inter[i * 10 + 8] = colors[i * 3 + 2];
+      if (px < bLoX) bLoX = px; if (py < bLoY) bLoY = py; if (pz < bLoZ) bLoZ = pz;
+      if (px > bHiX) bHiX = px; if (py > bHiY) bHiY = py; if (pz > bHiZ) bHiZ = pz;
+      inter[i * VS]     = px;
+      inter[i * VS + 1] = py;
+      inter[i * VS + 2] = pz;
+      inter[i * VS + 3] = nx;
+      inter[i * VS + 4] = ny;
+      inter[i * VS + 5] = nz;
+      inter[i * VS + 6] = colors[i * 3];
+      inter[i * VS + 7] = colors[i * 3 + 1];
+      inter[i * VS + 8] = colors[i * 3 + 2];
+      inter[i * VS + 10] = gi[i * 3];
+      inter[i * VS + 11] = gi[i * 3 + 1];
+      inter[i * VS + 12] = gi[i * 3 + 2];
       // Default procedural PBR roughness if caller didn't pass per-vertex roughness:
       // polished floors/pedestals/curved sculptures (0.14-0.24), matte walls (0.78).
       let r = 0.45;
@@ -2007,7 +1395,7 @@ export class WebGPUFastSDFAO {
       } else {
         r = 0.55;
       }
-      inter[i * 10 + 9] = r;
+      inter[i * VS + 9] = r;
     }
     const vb = d.createBuffer({ size: inter.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     d.queue.writeBuffer(vb, 0, inter);
@@ -2026,7 +1414,7 @@ export class WebGPUFastSDFAO {
     }
 
     // Build static 64x64x40 albedo + normal volumes for GPU relight
-    const vox = buildStaticVoxelAttributes(positions, normals, colors, idxArr, sdfMin, sdfSpan, RAD_DIMS);
+    const vox = buildStaticVoxelAttributes(positions, normals, gi, idxArr, sdfMin, sdfSpan, RAD_DIMS);
     const [rx, ry, rz] = RAD_DIMS;
     const albVol = d.createTexture({ size: RAD_DIMS, dimension: '3d', format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     const norVol = d.createTexture({ size: RAD_DIMS, dimension: '3d', format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -2035,8 +1423,20 @@ export class WebGPUFastSDFAO {
 
     // Direct storage buffers for Dual-Child Quantized SAH Contact BVH2
     const nodeData = bvh.uniforms.contactNodes.value.image.data;
-    const triData  = bvh.uniforms.contactTriangles.value.image.data;
     const gridData = bvh.uniforms.contactGrid.value.image.data;
+    // Leaf-ordered triangles (v0, e1, e2) with the per-triangle diffuse-bounce albedo in the three
+    // unused .w slots: the tracer shades bounce hits from the exact triangle it intersected.
+    const triData = new Float32Array(bvh.uniforms.contactTriangles.value.image.data);
+    const order = bvh.order;
+    if (order) {
+      for (let r = 0; r < order.length; r++) {
+        const k = order[r] * 3;
+        const i0 = idxArr[k] * 3, i1 = idxArr[k + 1] * 3, i2 = idxArr[k + 2] * 3;
+        triData[r * 12 + 3]  = (gi[i0] + gi[i1] + gi[i2]) / 3;
+        triData[r * 12 + 7]  = (gi[i0 + 1] + gi[i1 + 1] + gi[i2 + 1]) / 3;
+        triData[r * 12 + 11] = (gi[i0 + 2] + gi[i1 + 2] + gi[i2 + 2]) / 3;
+      }
+    }
     const mkStorage = (arr) => {
       const sz = Math.max(16, Math.ceil(arr.byteLength / 16) * 16);
       const buf = d.createBuffer({ size: sz, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -2051,9 +1451,30 @@ export class WebGPUFastSDFAO {
     const rootMin = bvh.uniforms.contactRootMin.value;
     const rootSpan = bvh.uniforms.contactRootSpan.value;
 
+    // Optional EG 2023 'blue' tight Brick-BVH2 (from pre-baked FSTB v2 brickMap or auto-selected on large SDFs)
+    let brickBvh = null;
+    const wantBrickBvh = brickMap !== null || buildBrickBvh === true || (buildBrickBvh === 'auto' && sdfHalf && shouldUseBrickBVH(sdfDims, sdfSpan));
+    if (wantBrickBvh) {
+      const built = brickMap
+        ? buildBrickBVHFromMap(brickMap)
+        : buildTightBrickBVH(sdfHalf, sdfDims, sdfMin, sdfSpan, { brickSize: 4, mode: 'blue' });
+      brickBvh = {
+        nodesBuf: mkStorage(built.nodes),
+        nodeCount: built.nodeCount,
+        rootMin: built.rootMin,
+        rootSpan: built.rootSpan,
+        bvhBuildMs: built.bvhBuildMs,
+        stats: built.stats || null,
+      };
+    }
+
     this.sceneRes = {
-      vb, ib, indexCount: idxArr.length, sdfTex, ownsSdfTex, albVol, norVol, bvhNodes, bvhTris, bvhGrid,
+      vb, ib, indexCount: idxArr.length, sdfTex, ownsSdfTex, albVol, norVol, bvhNodes, bvhTris, bvhGrid, brickBvh,
       sdfMin, sdfSpan, sdfDims, contactRange,
+      // Trilinear interpolation of an exact, 1-Lipschitz distance field sampled at voxel centres is
+      // wrong by at most half a voxel diagonal: the tracer's safe SDF step is d - epsSafe.
+      epsSafe: 0.5 * Math.hypot(sdfSpan[0] / sdfDims[0], sdfSpan[1] / sdfDims[1], sdfSpan[2] / sdfDims[2]) + 0.002,
+      boundsMin: [bLoX, bLoY, bLoZ], boundsMax: [bHiX, bHiY, bHiZ],
       gridMin: [gridMin.x, gridMin.y, gridMin.z],
       gridSize: bvh.uniforms.contactGridSize.value,
       gridDims: bvh.gridDims,
@@ -2117,10 +1538,18 @@ export class WebGPUFastSDFAO {
         { binding: 10, resource: this.rawAOGI.createView() },
         { binding: 11, resource: this.metaTex.createView() },
         { binding: 12, resource: { buffer: this.statsBuf } },
-        { binding: 13, resource: this.gAlbedo.createView() },
-        { binding: 14, resource: this.histMeta[1 - pIdx].createView() },
+        { binding: 13, resource: this.shadowTex.createView() },
+        { binding: 14, resource: this.shadowSamp },
+        { binding: 15, resource: this.rsmDepthTex.createView() },
+        { binding: 16, resource: this.rsmNorTex.createView() },
+        { binding: 17, resource: this.rsmAlbTex.createView() },
+        { binding: 18, resource: this.radVolA.createView() },
       ],
     });
+    this.rsmBG = d.createBindGroup({ layout: this.rsmPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.rsmUBuf } }] });
+    this.rsmDynBG = d.createBindGroup({ layout: this.rsmDynPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.rsmUBuf } }] });
+    this.shadowBG = d.createBindGroup({ layout: this.shadowPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.rsmUBuf } }] });
+    this.shadowDynBG = d.createBindGroup({ layout: this.shadowDynPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.rsmUBuf } }] });
     this.traceBG1B = [makeTraceBG(this.radVolA.createView(), 0), makeTraceBG(this.radVolA.createView(), 1)];
     this.traceBG2B = [makeTraceBG(this.radVolB.createView(), 0), makeTraceBG(this.radVolB.createView(), 1)];
 
@@ -2239,9 +1668,114 @@ export class WebGPUFastSDFAO {
     d.queue.submit([enc.finish()]);
   }
 
+  // Orthographic sun frame fitted to the mesh bounds (+ room for the dynamic objects).
+  _sunFrame() {
+    const s = this.sceneRes;
+    const l = Math.hypot(this.sunDir[0], this.sunDir[1], this.sunDir[2]) || 1;
+    const S = [this.sunDir[0] / l, this.sunDir[1] / l, this.sunDir[2] / l];
+    const up = Math.abs(S[2]) < 0.9 ? [0, 0, 1] : [0, 1, 0];
+    let R = [S[1] * up[2] - S[2] * up[1], S[2] * up[0] - S[0] * up[2], S[0] * up[1] - S[1] * up[0]];
+    const rl = Math.hypot(R[0], R[1], R[2]) || 1;
+    R = [R[0] / rl, R[1] / rl, R[2] / rl];
+    const U = [S[1] * R[2] - S[2] * R[1], S[2] * R[0] - S[0] * R[2], S[0] * R[1] - S[1] * R[0]];
+    let aMin = Infinity, aMax = -Infinity, bMin = Infinity, bMax = -Infinity, dMin = Infinity, dMax = -Infinity;
+    const pad = 0.6;
+    for (let k = 0; k < 8; k++) {
+      const x = (k & 1) ? s.boundsMax[0] + pad : s.boundsMin[0] - pad;
+      const y = (k & 2) ? s.boundsMax[1] + pad : s.boundsMin[1] - pad;
+      const z = (k & 4) ? s.boundsMax[2] + pad : s.boundsMin[2] - pad;
+      const a = x * R[0] + y * R[1] + z * R[2];
+      const b = x * U[0] + y * U[1] + z * U[2];
+      const dd = -(x * S[0] + y * S[1] + z * S[2]);
+      if (a < aMin) aMin = a; if (a > aMax) aMax = a;
+      if (b < bMin) bMin = b; if (b > bMax) bMax = b;
+      if (dd < dMin) dMin = dd; if (dd > dMax) dMax = dd;
+    }
+    const da = aMax - aMin, db = bMax - bMin, dz = dMax - dMin;
+    // Column-major world -> sun clip (x, y in [-1, 1], z in [0, 1], depth grows along the light).
+    const vp = new Float32Array([
+      2 * R[0] / da, 2 * U[0] / db, -S[0] / dz, 0,
+      2 * R[1] / da, 2 * U[1] / db, -S[1] / dz, 0,
+      2 * R[2] / da, 2 * U[2] / db, -S[2] / dz, 0,
+      -2 * aMin / da - 1, -2 * bMin / db - 1, -dMin / dz, 1,
+    ]);
+    return {
+      S, vp,
+      // world = O + U*u + V*v + D*depth for RSM uv in [0,1] (v down) and depth in [0,1]
+      O: [R[0] * aMin + U[0] * bMax - S[0] * dMin, R[1] * aMin + U[1] * bMax - S[1] * dMin, R[2] * aMin + U[2] * bMax - S[2] * dMin],
+      Uv: [R[0] * da, R[1] * da, R[2] * da],
+      Vv: [-U[0] * db, -U[1] * db, -U[2] * db],
+      Dv: [-S[0] * dz, -S[1] * dz, -S[2] * dz],
+      area: da * db,
+      shadowTexel: Math.max(da, db) / SHADOW_RES,
+    };
+  }
+
+  // Rasterize the sun depth map (hard sun visibility) and the reflective shadow map (sun-bounce VPL pool).
+  _renderSunMaps() {
+    if (!this.sceneRes) return;
+    const d = this.device, s = this.sceneRes;
+    const sun = this._sunFrame();
+    this.sun = sun;
+    const dynCount = Math.min(this.dynObjects ? this.dynObjects.length : 0, 4);
+    const uData = new Float32Array(52);
+    uData.set(sun.vp, 0);
+    uData.set([sun.S[0], sun.S[1], sun.S[2], 0], 16);
+    for (let i = 0; i < dynCount; i++) {
+      const o = this.dynObjects[i];
+      uData.set([o.pos[0], o.pos[1], o.pos[2], o.radius], 20 + i * 4);
+      uData.set([o.color[0], o.color[1], o.color[2], o.roughness], 36 + i * 4);
+    }
+    d.queue.writeBuffer(this.rsmUBuf, 0, uData);
+    const enc = d.createCommandEncoder();
+    const sp = enc.beginRenderPass({
+      colorAttachments: [],
+      depthStencilAttachment: { view: this.shadowTex.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+    });
+    sp.setPipeline(this.shadowPipe);
+    sp.setBindGroup(0, this.shadowBG);
+    sp.setVertexBuffer(0, s.vb);
+    sp.setIndexBuffer(s.ib, 'uint32');
+    sp.drawIndexed(s.indexCount);
+    if (dynCount > 0) {
+      sp.setPipeline(this.shadowDynPipe);
+      sp.setBindGroup(0, this.shadowDynBG);
+      sp.setVertexBuffer(0, this.orbVB);
+      sp.setIndexBuffer(this.orbIB, 'uint32');
+      sp.drawIndexed(this.orbIdxCount, dynCount);
+    }
+    sp.end();
+    const rp = enc.beginRenderPass({
+      colorAttachments: [
+        { view: this.rsmAlbTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+        { view: this.rsmNorTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+      ],
+      depthStencilAttachment: { view: this.rsmDepthTex.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+    });
+    rp.setPipeline(this.rsmPipe);
+    rp.setBindGroup(0, this.rsmBG);
+    rp.setVertexBuffer(0, s.vb);
+    rp.setIndexBuffer(s.ib, 'uint32');
+    rp.drawIndexed(s.indexCount);
+    if (dynCount > 0) {
+      rp.setPipeline(this.rsmDynPipe);
+      rp.setBindGroup(0, this.rsmDynBG);
+      rp.setVertexBuffer(0, this.orbVB);
+      rp.setIndexBuffer(this.orbIB, 'uint32');
+      rp.drawIndexed(this.orbIdxCount, dynCount);
+    }
+    rp.end();
+    d.queue.submit([enc.finish()]);
+    this._sunMapsDyn = dynCount > 0;
+  }
+
+  // The texture the composite pass sampled for the frame that was just rendered (linear GI rgb + AO a).
+  get finalAOGITex() { return this._finalAOGITex || this.denoiseA; }
+
   relight(softDecayHash = true) {
     if (!this.sceneRes) return;
     this.stillFrames = 0;
+    this._renderSunMaps();
     const d = this.device, s = this.sceneRes, q = WEBGPU_QUALITY_PRESETS[this.quality];
     const uBuf = new ArrayBuffer(96);
     const f = new Float32Array(uBuf), u = new Uint32Array(uBuf);
@@ -2310,7 +1844,6 @@ export class WebGPUFastSDFAO {
     const traceShadows = !camSame || hasDyn || hasOrb || this.stillFrames < 28;
     const traceRefl = this.useGI && this.useReflections && (!camSame || hasDyn || hasOrb || this.stillFrames < 46);
     const effShadowSteps = (!camSame || hasDyn) ? Math.min(q.shadowSteps, 32) : q.shadowSteps;
-    const effGiSteps = (!camSame) ? Math.min(q.giSteps, 10) : q.giSteps;
     const effDenoisePasses = (!camSame || hasDyn) ? Math.min(q.denoisePasses, 2) : q.denoisePasses;
 
     const camData = new Float32Array(64);
@@ -2320,11 +1853,15 @@ export class WebGPUFastSDFAO {
     camData.set(dynCR, 48);
     d.queue.writeBuffer(this.camUBuf, 0, camData);
 
-    const tBuf = new ArrayBuffer(384);
+    // Dynamic objects cast sun shadows and bounce sun light: keep the sun maps in step with them.
+    if (hasDyn || this._sunMapsDyn || !this.sun) this._renderSunMaps();
+    const sun = this.sun;
+
+    const tBuf = new ArrayBuffer(544);
     const tf = new Float32Array(tBuf), tu = new Uint32Array(tBuf);
     tf.set(vp, 0);
-    tf.set([s.sdfMin[0], s.sdfMin[1], s.sdfMin[2], 0], 16);
-    tf.set([1 / s.sdfSpan[0], 1 / s.sdfSpan[1], 1 / s.sdfSpan[2], 0], 20);
+    tf.set([s.sdfMin[0], s.sdfMin[1], s.sdfMin[2], this.seedShift[0]], 16);
+    tf.set([1 / s.sdfSpan[0], 1 / s.sdfSpan[1], 1 / s.sdfSpan[2], this.seedShift[1]], 20);
     tf.set([s.gridMin[0], s.gridMin[1], s.gridMin[2], s.gridSize], 24);
     tf.set([s.gridDims[0], s.gridDims[1], s.gridDims[2], s.contactRange], 28);
     tf.set([this.sunDir[0], this.sunDir[1], this.sunDir[2], RAD_SCALE], 32);
@@ -2332,12 +1869,19 @@ export class WebGPUFastSDFAO {
     tf.set([this.emissiveCol[0], this.emissiveCol[1], this.emissiveCol[2], q.giMaxDist], 40);
     tf.set([this.aoW, this.aoH, this.frame, 0.0005], 44);
     tu.set([q.rays, q.maxSamples, this.useGI ? 1 : 0, (this.useHash && !hasDyn && !hasOrb) ? 1 : 0], 48);
-    const extraFlags = (this.reuseEnabled ? 1 : 0) | (traceShadows ? 2 : 0) | (q.multiBounce ? 4 : 0) | (hasDyn ? 8 : 0) | ((effGiSteps & 0xFF) << 8);
+    const extraFlags = (traceShadows ? 2 : 0) | (q.multiBounce ? 4 : 0) | (hasDyn ? 8 : 0);
     tu.set([effShadowSteps, HASH_MASK, extraFlags, s.nodeCount], 52);
     tf.set([s.rootMin[0], s.rootMin[1], s.rootMin[2], 0], 56);
     tf.set([s.rootSpan[0], s.rootSpan[1], s.rootSpan[2], 0], 60);
     tf.set(dynPR, 64);
     tf.set(dynCR, 80);
+    tf.set(sun.vp, 96);
+    tf.set([sun.O[0], sun.O[1], sun.O[2], 0], 112);
+    tf.set([sun.Uv[0], sun.Uv[1], sun.Uv[2], 0], 116);
+    tf.set([sun.Vv[0], sun.Vv[1], sun.Vv[2], 0], 120);
+    tf.set([sun.Dv[0], sun.Dv[1], sun.Dv[2], 0], 124);
+    tf.set([sun.area, RSM_RES, sun.shadowTexel, s.epsSafe], 128);
+    tu.set([q.risCandidates ?? RIS_CANDIDATES, q.lightSamples ?? 1, MARCH_MAX_ITER, 0], 132);
     d.queue.writeBuffer(this.traceUBuf, 0, tBuf);
 
     const rBuf = new ArrayBuffer(384);
@@ -2449,6 +1993,7 @@ export class WebGPUFastSDFAO {
     const enc = d.createCommandEncoder();
 
     // Pass 1: Half-Res G-Buffer
+    const PF0 = this.profileStages && this.hasTimestamp;
     const gp = enc.beginRenderPass({
       colorAttachments: [
         { view: this.gPosDepth[curIdx].createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
@@ -2456,7 +2001,7 @@ export class WebGPUFastSDFAO {
         { view: this.gAlbedo.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
       ],
       depthStencilAttachment: { view: this.gDepth.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
-      ...(this.hasTimestamp ? { timestampWrites: { querySet: this.tsQuery, beginningOfPassWriteIndex: 0 } } : {}),
+      ...(PF0 ? { timestampWrites: { querySet: this.pfQuery, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : (this.hasTimestamp ? { timestampWrites: { querySet: this.tsQuery, beginningOfPassWriteIndex: 0 } } : {})),
     });
     gp.setPipeline(this.gPipe);
     gp.setBindGroup(0, this.gBG);
@@ -2473,19 +2018,32 @@ export class WebGPUFastSDFAO {
     gp.end();
 
     // Pass 2 & 3: Trace (BVH2 + 2x2 Occlusion-Point Reuse + SHaRC Hash) + Temporal EMA + A-Trous Denoise
-    const cp = enc.beginComputePass();
+    // With profileStages each compute stage gets its own pass and timestamp pair; otherwise one pass.
+    const PF = this.profileStages && this.hasTimestamp;
+    const pfNames = [];
+    let cp;
+    const stage = (name) => {
+      if (!PF) { if (!cp) cp = enc.beginComputePass(); return; }
+      if (cp) cp.end();
+      const i = pfNames.length; pfNames.push(name);
+      cp = enc.beginComputePass({ timestampWrites: { querySet: this.pfQuery, beginningOfPassWriteIndex: 2 + 2 * i, endOfPassWriteIndex: 3 + 2 * i } });
+    };
+    stage('trace');
     cp.setPipeline(this.tracePipe);
     cp.setBindGroup(0, (q.multiBounce ? this.traceBG2B : this.traceBG1B)[curIdx]);
     cp.dispatchWorkgroups(Math.ceil(this.aoW / 8), Math.ceil(this.aoH / 8));
 
+    stage('temporal');
     cp.setPipeline(this.tempPipe);
     cp.setBindGroup(0, this.tempBG[curIdx]);
     cp.dispatchWorkgroups(Math.ceil(this.aoW / 8), Math.ceil(this.aoH / 8));
 
     if (traceRefl || (this.useGI && !this.useReflections && this.stillFrames < 2)) {
+      stage('reflTrace');
       cp.setPipeline(this.reflTracePipe);
       cp.setBindGroup(0, (q.multiBounce ? this.reflTraceBG2B : this.reflTraceBG1B)[curIdx]);
       cp.dispatchWorkgroups(Math.ceil(this.aoW / 8), Math.ceil(this.aoH / 8));
+      stage('reflFilter');
       cp.setPipeline(this.reflFiltPipe);
       cp.setBindGroup(0, this.reflFiltBG[curIdx]);
       cp.dispatchWorkgroups(Math.ceil(this.aoW / 8), Math.ceil(this.aoH / 8));
@@ -2494,6 +2052,7 @@ export class WebGPUFastSDFAO {
     let compBG = this.compBGHist[curIdx];
     let dynCompBG = this.dynCompBGHist[curIdx];
     if (this.useGI) {
+      stage('denoise');
       cp.setPipeline(this.denoisePipe);
       cp.setBindGroup(0, this.denoiseBG1[curIdx]);
       cp.dispatchWorkgroups(Math.ceil(this.aoW / 8), Math.ceil(this.aoH / 8));
@@ -2513,6 +2072,7 @@ export class WebGPUFastSDFAO {
       }
     } else {
       // Single stride-1 plane-aware AO polish dissolves SHaRC cell jitter while preserving sharp contacts
+      stage('denoise');
       cp.setPipeline(this.denoisePipe);
       cp.setBindGroup(0, this.denoiseBG1[curIdx]);
       cp.dispatchWorkgroups(Math.ceil(this.aoW / 8), Math.ceil(this.aoH / 8));
@@ -2530,11 +2090,12 @@ export class WebGPUFastSDFAO {
         storeOp: 'store',
       }],
       depthStencilAttachment: { view: this.fullDepth.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
-      ...(this.hasTimestamp ? { timestampWrites: { querySet: this.tsQuery, endOfPassWriteIndex: 1 } } : {}),
+      ...(PF ? { timestampWrites: { querySet: this.pfQuery, beginningOfPassWriteIndex: 30, endOfPassWriteIndex: 31 } } : (this.hasTimestamp ? { timestampWrites: { querySet: this.tsQuery, endOfPassWriteIndex: 1 } } : {})),
     });
     fp.setPipeline(this.compPipe);
     fp.setBindGroup(0, compBG);
     this._lastCompBG = compBG;
+    this._finalAOGITex = compBG === this.compBGD2[curIdx] ? this.denoiseB : (compBG === this.compBGD1[curIdx] ? this.denoiseA : this.histAOGI[curIdx]);
     fp.setVertexBuffer(0, s.vb);
     fp.setIndexBuffer(s.ib, 'uint32');
     fp.drawIndexed(s.indexCount);
@@ -2566,12 +2127,30 @@ export class WebGPUFastSDFAO {
     if (!this._statsMapped) {
       enc.copyBufferToBuffer(this.statsBuf, 0, this.statsRead, 0, 16);
     }
-    if (this.hasTimestamp && !this._tsMapped) {
+    if (PF) {
+      enc.resolveQuerySet(this.pfQuery, 0, 32, this.pfResolve, 0);
+      if (!this._pfMapped) enc.copyBufferToBuffer(this.pfResolve, 0, this.pfRead, 0, 256);
+    } else if (this.hasTimestamp && !this._tsMapped) {
       enc.resolveQuerySet(this.tsQuery, 0, 2, this.tsResolve, 0);
       enc.copyBufferToBuffer(this.tsResolve, 0, this.tsRead, 0, 16);
     }
     d.queue.submit([enc.finish()]);
     this.frame++;
+    if (PF && !this._pfMapped) {
+      this._pfMapped = true;
+      this.pfPromise = this.pfRead.mapAsync(GPUMapMode.READ).then(() => {
+        const ts = new BigInt64Array(this.pfRead.getMappedRange().slice(0));
+        this.pfRead.unmap();
+        this._pfMapped = false;
+        const out = {};
+        out.gbuffer = Number(ts[1] - ts[0]) / 1e6;
+        for (let i = 0; i < pfNames.length; i++) out[pfNames[i]] = (out[pfNames[i]] || 0) + Number(ts[3 + 2 * i] - ts[2 + 2 * i]) / 1e6;
+        out.composite = Number(ts[31] - ts[30]) / 1e6;
+        out.total = Number(ts[31] - ts[0]) / 1e6;
+        this.lastProfile = out;
+        return out;
+      });
+    }
 
     if (!this._statsMapped) {
       this._statsMapped = true;
@@ -2583,7 +2162,7 @@ export class WebGPUFastSDFAO {
         this._statsMapped = false;
       }).catch(() => { this._statsMapped = false; });
     }
-    if (this.hasTimestamp && !this._tsMapped) {
+    if (!PF && this.hasTimestamp && !this._tsMapped) {
       this._tsMapped = true;
       this.tsRead.mapAsync(GPUMapMode.READ).then(() => {
         const ts = new BigInt64Array(this.tsRead.getMappedRange());

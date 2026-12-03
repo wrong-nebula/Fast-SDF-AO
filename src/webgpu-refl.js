@@ -192,10 +192,10 @@ fn bvhContactHit(origin: vec3<f32>, w: vec3<f32>, root: u32, cnt: u32, qMin: vec
     return testLeafHit(nd.w, origin, w, bestT);
   }
   var anyHit = false;
-  var stack: array<u32, 16>;
+  var stack: array<u32, 28>;
   var sp = 0u;
   var pair = root;
-  for (var visit = 0u; visit < 256u; visit++) {
+  for (var visit = 0u; visit < 512u; visit++) {
     let ndL = bvhNodes[pair];
     let ndR = bvhNodes[pair + 1u];
     let tL = boxHit(ndL, qInv, qOff, *bestT);
@@ -212,10 +212,10 @@ fn bvhContactHit(origin: vec3<f32>, w: vec3<f32>, root: u32, cnt: u32, qMin: vec
     }
     if (hitL && hitR) {
       if (tL <= tR) {
-        if (sp < 16u) { stack[sp] = ndR.w; sp += 1u; }
+        if (sp < 28u) { stack[sp] = ndR.w; sp += 1u; }
         pair = ndL.w;
       } else {
-        if (sp < 16u) { stack[sp] = ndL.w; sp += 1u; }
+        if (sp < 28u) { stack[sp] = ndL.w; sp += 1u; }
         pair = ndR.w;
       }
       continue;

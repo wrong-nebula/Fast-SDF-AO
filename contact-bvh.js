@@ -1041,6 +1041,9 @@ export function buildContactBVH(objects,T,{gridSize=0,range=.25,maxLeaf=7,maxTex
    contactRootSpan:{value:new T.Vector3(...rootSpan)},
   },
   gridDims,gridSize:resolvedGridSize,maxTreeNodes,triangles:triCount,nodes:nodeLen,
+  // Leaf slot r -> source triangle index (object order, then instance, then index order). Lets callers
+  // attach per-triangle attributes (albedo, material) to the leaf-ordered triangle texels.
+  order:ordIdx.subarray(0,ordLen),
   bytes:nBuf.byteLength+tBuf.byteLength+gridData.byteLength,
   dispose(){nodeTexture.dispose();triangleTexture.dispose();gridTexture.dispose();}
  };

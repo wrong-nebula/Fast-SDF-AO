@@ -177,6 +177,8 @@ try {
         fetchGzipHalf('./assets/gallery.f16.gz'),
       ]);
       const data = mod.buildGalleryGeometryData();
+      // Diffuse-bounce albedo stays the mesh's own albedo (the chrome override below only changes shading).
+      data.giColors = data.colors.slice();
       // Make the central hero sphere at (0.36, -0.16, 1.08, r=0.40) half mirror-smooth chrome (left)
       // and half brushed rough chrome (right) to showcase real-time SDF glossy + rough reflections.
       const vCnt = data.positions.length / 3;
@@ -205,7 +207,7 @@ try {
       data.roughness = rough;
       const mesh = makeThreeMesh(data);
       const contactRange = Math.max(0.18, 0.12 + 0.5 * Math.hypot(mod.GALLERY_SDF_SPAN[0] / mod.GALLERY_SDF_DIMS[0], mod.GALLERY_SDF_SPAN[1] / mod.GALLERY_SDF_DIMS[1], mod.GALLERY_SDF_SPAN[2] / mod.GALLERY_SDF_DIMS[2]));
-      const bvh = buildContactBVH([mesh], T, { gridSize: 'auto', range: contactRange + 0.0005 });
+      const bvh = buildContactBVH([mesh], T, { gridSize: 0, maxLeaf: 2 });
       sceneCache[name] = { ...data, sdfHalf, sdfDims: mod.GALLERY_SDF_DIMS, sdfMin: mod.GALLERY_SDF_MIN, sdfSpan: mod.GALLERY_SDF_SPAN, bvh, contactRange, cam: mod.GALLERY_CAMERA, useGI: true };
     } else if (name === 'atrium') {
       const [mod, sdfHalf] = await Promise.all([
@@ -215,7 +217,7 @@ try {
       const data = mod.buildAtriumGeometryData();
       const mesh = makeThreeMesh(data);
       const contactRange = Math.max(0.18, 0.12 + 0.5 * Math.hypot(mod.ATRIUM_SDF_SPAN[0] / mod.ATRIUM_SDF_DIMS[0], mod.ATRIUM_SDF_SPAN[1] / mod.ATRIUM_SDF_DIMS[1], mod.ATRIUM_SDF_SPAN[2] / mod.ATRIUM_SDF_DIMS[2]));
-      const bvh = buildContactBVH([mesh], T, { gridSize: 'auto', range: contactRange + 0.0005 });
+      const bvh = buildContactBVH([mesh], T, { gridSize: 0, maxLeaf: 2 });
       sceneCache[name] = { ...data, sdfHalf, sdfDims: mod.ATRIUM_SDF_DIMS, sdfMin: mod.ATRIUM_SDF_MIN, sdfSpan: mod.ATRIUM_SDF_SPAN, bvh, contactRange, cam: mod.ATRIUM_CAMERA, useGI: true };
     } else {
       const [boxes, sdfHalf] = await Promise.all([
@@ -225,7 +227,7 @@ try {
       const data = buildArchiveMeshData(boxes);
       const mesh = makeThreeMesh(data);
       const contactRange = 0.24;
-      const bvh = buildContactBVH([mesh], T, { gridSize: 1, range: contactRange + 0.0005 });
+      const bvh = buildContactBVH([mesh], T, { gridSize: 0, maxLeaf: 2 });
       sceneCache[name] = {
         ...data, sdfHalf, sdfDims: [256, 176, 80], sdfMin: [-1, -1, -1], sdfSpan: [26, 18, 8], bvh, contactRange,
         cam: { position: [18, -4, 7.3], target: [10.8, 8.8, 1.4] }, useGI: false,
@@ -352,20 +354,18 @@ try {
     const sdfDims = [96, 96, 56];
     const contactRange = Math.max(0.18, 0.12 + 0.5 * Math.hypot(sdfSpan[0] / sdfDims[0], sdfSpan[1] / sdfDims[1], sdfSpan[2] / sdfDims[2]));
 
-    // Build global BVH2 for GPU SDF bake + local grid BVH2 for runtime near contacts
+    // Build one Global Quantized SAH BVH2 (used for both GPU SDF baking and exact runtime tracing)
     const tBvh0 = performance.now();
-    const globalBvh = buildContactBVH([mesh], T, { gridSize: 0, range: 1e4 });
-    const contactBvh = buildContactBVH([mesh], T, { gridSize: 'auto', range: contactRange + 0.0005 });
+    const globalBvh = buildContactBVH([mesh], T, { gridSize: 0, maxLeaf: 2 });
     const bvhMs = performance.now() - tBvh0;
 
     const { sdfTex, bakeMs } = await gpu.bakeSDF(globalBvh, { sdfMin, sdfSpan, sdfDims, clip: 1.5 });
-    globalBvh.dispose();
 
     activeScene = 'custom';
     document.querySelectorAll('button[data-scene]').forEach(b => b.setAttribute('aria-pressed', 'false'));
     gpu.sunDir = sunDirFromDeg(sunDeg);
     gpu.emissiveCol = [0, 0, 0];
-    gpu.loadScene({ ...data, sdfTex, sdfDims, sdfMin, sdfSpan, bvh: contactBvh, contactRange, useGI: true });
+    gpu.loadScene({ ...data, sdfTex, sdfDims, sdfMin, sdfSpan, bvh: globalBvh, contactRange, useGI: true });
     camera.position.set(0.8, -8.4, 3.2);
     controls.target.set(0, 0, 1.5);
     controls.update();
