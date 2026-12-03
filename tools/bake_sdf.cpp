@@ -568,7 +568,7 @@ static uint16_t floatToHalf(float f){
 }
 
 int main(int argc,char** argv){
-    std::string boxes,obj,points,writePoints,out,brickOut,statsPath,search="bvh-neighbour"; int subdiv=1; size_t sample=0,validate=0; uint64_t seed=1; double cellOverride=0; V3 lo{0,0,0},span{0,0,0}; int RX=128,RY=128,RZ=128,block=8,threads=int(std::max(1u,std::thread::hardware_concurrency())); double clip=1.5,reach=0; bool writeF16=false;
+    std::string boxes,obj,points,writePoints,out,brickOut,brickMode="blue",statsPath,search="bvh-neighbour"; int subdiv=1,brickSize=8; size_t sample=0,validate=0; uint64_t seed=1; double cellOverride=0; V3 lo{0,0,0},span{0,0,0}; int RX=128,RY=128,RZ=128,block=8,threads=int(std::max(1u,std::thread::hardware_concurrency())); double clip=1.5,reach=0; bool writeF16=false;
     for(int i=1;i<argc;++i){
         std::string a=argv[i]; auto need=[&](int n){if(i+n>=argc)throw std::runtime_error("missing value for "+a);};
         if(a=="--boxes"){need(1);boxes=argv[++i];}
@@ -580,6 +580,8 @@ int main(int argc,char** argv){
         else if(a=="--seed"){need(1);seed=std::strtoull(argv[++i],nullptr,10);}
         else if(a=="--out"){need(1);out=argv[++i];}
         else if(a=="--brick-out"){need(1);brickOut=argv[++i];}
+        else if(a=="--brick-size"){need(1);brickSize=std::max(1,std::atoi(argv[++i]));}
+        else if(a=="--brick-mode"){need(1);brickMode=argv[++i];}
         else if(a=="--f16"){writeF16=true;}
         else if(a=="--stats"){need(1);statsPath=argv[++i];}
         else if(a=="--lo"){need(3);for(int k=0;k<3;++k)lo[k]=std::atof(argv[++i]);}
@@ -792,31 +794,118 @@ int main(int argc,char** argv){
     js<<"}";
     std::cout<<js.str()<<"\n";
     if(!statsPath.empty())std::ofstream(statsPath)<<js.str()<<"\n";
-    // Optional 2-level sparse narrow-band 8^3 brick map export (indirection table + active bricks in f16).
-    if(!brickOut.empty()&&block==8){
-        std::vector<uint32_t> indir(size_t(NBX)*NBY*NBZ,0xFFFFFFFFu);
+    // Optional 2-level sparse brick map export with tight per-brick AABBs
+    // (Hansson-Soderlund & Akenine-Moller, Eurographics 2023, Sec. 2 & 3).
+    // Modes: "blue" (exact trilinear edge zero-crossings), "green" (occupancy-style voxel bounds),
+    // or "lipschitz" (100%-conservative 1-Lipschitz face-carved bounds for exact triangle surfaces).
+    if(!brickOut.empty()){
+        const int BS=brickSize;
+        const int CX=RX-1,CY=RY-1,CZ=RZ-1;
+        const int BNX=(CX+BS-1)/BS,BNY=(CY+BS-1)/BS,BNZ=(CZ+BS-1)/BS;
+        const size_t nBricks=size_t(BNX)*BNY*BNZ;
+        const int modeId=(brickMode=="green")?1:(brickMode=="lipschitz"?2:0);
+        std::vector<float> bLo(nBricks*3,INFINITY),bHi(nBricks*3,-INFINITY);
+        const double hd=.5*std::sqrt(dot3(vox,vox)),eps16=0.002,epsSafe=hd+eps16;
+        const double rYZ=.5*std::hypot(vox[1],vox[2]),rXZ=.5*std::hypot(vox[0],vox[2]),rXY=.5*std::hypot(vox[0],vox[1]);
+        const size_t sY=size_t(RX),sZ=size_t(RX)*RY;
+        for(int cz=0;cz<CZ;++cz){
+            const int bz=cz/BS; const size_t z0=size_t(cz)*sZ,z1=size_t(cz+1)*sZ;
+            for(int cy=0;cy<CY;++cy){
+                const int by=cy/BS; const size_t y0=size_t(cy)*sY,y1=size_t(cy+1)*sY;
+                const size_t p00=z0+y0,p01=z0+y1,p10=z1+y0,p11=z1+y1;
+                const size_t bRow=(size_t(bz)*BNY+by)*BNX;
+                for(int cx=0;cx<CX;++cx){
+                    const float s000=field[p00+cx],s100=field[p00+cx+1],s010=field[p01+cx],s110=field[p01+cx+1];
+                    const float s001=field[p10+cx],s101=field[p10+cx+1],s011=field[p11+cx],s111=field[p11+cx+1];
+                    const float sMin=std::min({s000,s100,s010,s110,s001,s101,s011,s111});
+                    const float sMax=std::max({s000,s100,s010,s110,s001,s101,s011,s111});
+                    float lx=0.f,ly=0.f,lz=0.f,hx=1.f,hy=1.f,hz=1.f;
+                    if(modeId==2){
+                        if(sMin>float(epsSafe)||sMax<-float(epsSafe))continue;
+                        auto clr=[&](float mn,float mx){return mn>0.f?std::max(0.0,double(mn)-eps16):(mx<0.f?std::max(0.0,-double(mx)-eps16):0.0);};
+                        const double cX0=clr(std::min({s000,s010,s001,s011}),std::max({s000,s010,s001,s011}));
+                        const double cX1=clr(std::min({s100,s110,s101,s111}),std::max({s100,s110,s101,s111}));
+                        const double cY0=clr(std::min({s000,s100,s001,s101}),std::max({s000,s100,s001,s101}));
+                        const double cY1=clr(std::min({s010,s110,s011,s111}),std::max({s010,s110,s011,s111}));
+                        const double cZ0=clr(std::min({s000,s100,s010,s110}),std::max({s000,s100,s010,s110}));
+                        const double cZ1=clr(std::min({s001,s101,s011,s111}),std::max({s001,s101,s011,s111}));
+                        lx=cX0>rYZ?float(std::min(1.0,std::sqrt(cX0*cX0-rYZ*rYZ)/vox[0])):0.f;
+                        hx=cX1>rYZ?float(std::max(0.0,1.0-std::sqrt(cX1*cX1-rYZ*rYZ)/vox[0])):1.f;
+                        if(lx>hx)continue;
+                        ly=cY0>rXZ?float(std::min(1.0,std::sqrt(cY0*cY0-rXZ*rXZ)/vox[1])):0.f;
+                        hy=cY1>rXZ?float(std::max(0.0,1.0-std::sqrt(cY1*cY1-rXZ*rXZ)/vox[1])):1.f;
+                        if(ly>hy)continue;
+                        lz=cZ0>rXY?float(std::min(1.0,std::sqrt(cZ0*cZ0-rXY*rXY)/vox[2])):0.f;
+                        hz=cZ1>rXY?float(std::max(0.0,1.0-std::sqrt(cZ1*cZ1-rXY*rXY)/vox[2])):1.f;
+                        if(lz>hz)continue;
+                    }else{
+                        if(sMin>0.f||sMax<0.f)continue;
+                        if(modeId==0){
+                            // Eq. (3) face-zero initialization + Eq. (2) 12-edge linear crossings
+                            lx=(s000==0.f||s010==0.f||s001==0.f||s011==0.f)?0.f:1.f;
+                            hx=(s100==0.f||s110==0.f||s101==0.f||s111==0.f)?1.f:0.f;
+                            ly=(s000==0.f||s100==0.f||s001==0.f||s101==0.f)?0.f:1.f;
+                            hy=(s010==0.f||s110==0.f||s011==0.f||s111==0.f)?1.f:0.f;
+                            lz=(s000==0.f||s100==0.f||s010==0.f||s110==0.f)?0.f:1.f;
+                            hz=(s001==0.f||s101==0.f||s011==0.f||s111==0.f)?1.f:0.f;
+                            auto addX=[&](float a,float b,float y,float z){if(a*b<=0.f&&a!=b){const float t=a/(a-b);lx=std::min(lx,t);hx=std::max(hx,t);ly=std::min(ly,y);hy=std::max(hy,y);lz=std::min(lz,z);hz=std::max(hz,z);}};
+                            auto addY=[&](float a,float b,float x,float z){if(a*b<=0.f&&a!=b){const float t=a/(a-b);lx=std::min(lx,x);hx=std::max(hx,x);ly=std::min(ly,t);hy=std::max(hy,t);lz=std::min(lz,z);hz=std::max(hz,z);}};
+                            auto addZ=[&](float a,float b,float x,float y){if(a*b<=0.f&&a!=b){const float t=a/(a-b);lx=std::min(lx,x);hx=std::max(hx,x);ly=std::min(ly,y);hy=std::max(hy,y);lz=std::min(lz,t);hz=std::max(hz,t);}};
+                            addX(s000,s100,0.f,0.f);addX(s010,s110,1.f,0.f);addX(s001,s101,0.f,1.f);addX(s011,s111,1.f,1.f);
+                            addY(s000,s010,0.f,0.f);addY(s100,s110,1.f,0.f);addY(s001,s011,0.f,1.f);addY(s101,s111,1.f,1.f);
+                            addZ(s000,s001,0.f,0.f);addZ(s100,s101,1.f,0.f);addZ(s010,s011,0.f,1.f);addZ(s110,s111,1.f,1.f);
+                            if(lx>hx||ly>hy||lz>hz)continue;
+                        }
+                    }
+                    const size_t bid=bRow+size_t(cx/BS);
+                    const float wx0=float(lo[0]+(cx+0.5+lx)*vox[0]),wx1=float(lo[0]+(cx+0.5+hx)*vox[0]);
+                    const float wy0=float(lo[1]+(cy+0.5+ly)*vox[1]),wy1=float(lo[1]+(cy+0.5+hy)*vox[1]);
+                    const float wz0=float(lo[2]+(cz+0.5+lz)*vox[2]),wz1=float(lo[2]+(cz+0.5+hz)*vox[2]);
+                    bLo[bid*3+0]=std::min(bLo[bid*3+0],wx0);bHi[bid*3+0]=std::max(bHi[bid*3+0],wx1);
+                    bLo[bid*3+1]=std::min(bLo[bid*3+1],wy0);bHi[bid*3+1]=std::max(bHi[bid*3+1],wy1);
+                    bLo[bid*3+2]=std::min(bLo[bid*3+2],wz0);bHi[bid*3+2]=std::max(bHi[bid*3+2],wz1);
+                }
+            }
+        }
+        std::vector<uint32_t> indir(nBricks,0xFFFFFFFFu);
+        std::vector<float> tightAABBs;
         std::vector<uint16_t> bricks;
         uint32_t activeBricks=0;
-        for(int bz=0;bz<NBZ;++bz)for(int by=0;by<NBY;++by)for(int bx=0;bx<NBX;++bx){
-            bool active=false;
-            for(int z=0;z<8&&!active;++z)for(int y=0;y<8&&!active;++y){
-                const float* row=field+(size_t(bz*8+z)*RY+(by*8+y))*RX+bx*8;
-                for(int x=0;x<8;++x)if(std::fabs(row[x])<fclip){active=true;break;}
-            }
-            if(!active)continue;
-            indir[(size_t(bz)*NBY+by)*NBX+bx]=activeBricks++;
-            for(int z=0;z<8;++z)for(int y=0;y<8;++y){
-                const float* row=field+(size_t(bz*8+z)*RY+(by*8+y))*RX+bx*8;
-                for(int x=0;x<8;++x)bricks.push_back(floatToHalf(row[x]));
+        double fullArea=0,tightArea=0,fullVol=0,tightVol=0;
+        const int S1=BS+1; // (BS+1)^3 corner samples per brick for self-contained trilinear lookup
+        for(int bz=0;bz<BNZ;++bz)for(int by=0;by<BNY;++by)for(int bx=0;bx<BNX;++bx){
+            const size_t bid=(size_t(bz)*BNY+by)*BNX+bx;
+            if(bLo[bid*3]>bHi[bid*3])continue;
+            indir[bid]=activeBricks++;
+            for(int k=0;k<3;++k)tightAABBs.push_back(bLo[bid*3+k]);
+            for(int k=0;k<3;++k)tightAABBs.push_back(bHi[bid*3+k]);
+            const double fx=(std::min(CX,(bx+1)*BS)-bx*BS)*vox[0];
+            const double fy=(std::min(CY,(by+1)*BS)-by*BS)*vox[1];
+            const double fz=(std::min(CZ,(bz+1)*BS)-bz*BS)*vox[2];
+            const double tx=bHi[bid*3+0]-bLo[bid*3+0],ty=bHi[bid*3+1]-bLo[bid*3+1],tz=bHi[bid*3+2]-bLo[bid*3+2];
+            fullArea+=2*(fx*fy+fy*fz+fz*fx); tightArea+=2*(tx*ty+ty*tz+tz*tx);
+            fullVol+=fx*fy*fz; tightVol+=tx*ty*tz;
+            for(int z=0;z<S1;++z){
+                const int gz=std::min(RZ-1,bz*BS+z);
+                for(int y=0;y<S1;++y){
+                    const int gy=std::min(RY-1,by*BS+y);
+                    const float* row=field+(size_t(gz)*RY+gy)*RX;
+                    for(int x=0;x<S1;++x)bricks.push_back(floatToHalf(row[std::min(RX-1,bx*BS+x)]));
+                }
             }
         }
         std::ofstream bo(brickOut,std::ios::binary);
-        uint32_t hdr[6]={uint32_t(RX),uint32_t(RY),uint32_t(RZ),uint32_t(NBX),uint32_t(NBY),uint32_t(NBZ)};
+        // Version 2 header ("FSTB"): magic, version=2, res(3), brickDims(3), brickSize, modeId, activeBricks
+        const uint32_t hdr[11]={0x42545346u,2u,uint32_t(RX),uint32_t(RY),uint32_t(RZ),uint32_t(BNX),uint32_t(BNY),uint32_t(BNZ),uint32_t(BS),uint32_t(modeId),activeBricks};
         bo.write((const char*)hdr,sizeof(hdr));
-        bo.write((const char*)&activeBricks,4);
         bo.write((const char*)indir.data(),indir.size()*4);
+        bo.write((const char*)tightAABBs.data(),tightAABBs.size()*4);
         bo.write((const char*)bricks.data(),bricks.size()*2);
-        std::cerr<<"brick-map: "<<activeBricks<<"/"<<(NBX*NBY*NBZ)<<" active 8^3 bricks ("<<(indir.size()*4+bricks.size()*2)/1024<<" KiB)\n";
+        const double areaRed=fullArea>0?100.0*(1.0-tightArea/fullArea):0.0;
+        const double volRed=fullVol>0?100.0*(1.0-tightVol/fullVol):0.0;
+        std::cerr<<"brick-map ("<<brickMode<<", "<<BS<<"^3): "<<activeBricks<<"/"<<nBricks
+                 <<" occupied bricks, tight AABB area -"<<std::fixed<<std::setprecision(1)<<areaRed
+                 <<"%, vol -"<<volRed<<"% ("<<(indir.size()*4+tightAABBs.size()*4+bricks.size()*2)/1024<<" KiB)\n";
     }
     // Raw write() loop, then flush and _exit.
     {const int fd=::open(out.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0644);

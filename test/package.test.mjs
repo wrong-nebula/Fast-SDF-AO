@@ -24,6 +24,14 @@ import {
   CONTACT_GLSL,
 } from '../src/index.js';
 import {
+  computeTightVoxelAABB,
+  computeTightBrickAABBs,
+  buildTightBrickBVH,
+  parseBrickMap,
+  buildBrickBVHFromMap,
+  shouldUseBrickBVH,
+} from '../src/sdf-bricks.js';
+import {
   ATRIUM_SDF_DIMS,
   ATRIUM_SDF_MIN,
   ATRIUM_SDF_SPAN,
@@ -166,6 +174,7 @@ try {
     'f 1 3 5', 'f 3 2 5', 'f 2 4 5', 'f 4 1 5',
     'f 3 1 6', 'f 2 3 6', 'f 4 2 6', 'f 1 4 6',
   ].join('\n') + '\n');
+  const brickPath = path.join(tmpDir, 'octa.bricks');
   const bakeOut = execFileSync('node', [
     path.join(repoRoot, 'bin/bake-sdf.mjs'),
     '--obj', objPath,
@@ -173,6 +182,9 @@ try {
     '--span', '4', '4', '4',
     '--res', '32',
     '--f16',
+    '--brick-out', brickPath,
+    '--brick-size', '4',
+    '--brick-mode', 'blue',
     '--validate', '200',
     '--out', outPath,
   ], { encoding: 'utf8' });
@@ -180,9 +192,45 @@ try {
   assert.equal(stats.validate.mismatches, 0);
   assert.equal(stats.validate.sign_errors, 0);
   assert.equal(fs.statSync(outPath).size, 32 * 32 * 32 * 2);
-  console.log(`   OK (32^3 FP16 bake in ${stats.ms.total.toFixed(1)} ms, 200/200 brute-force exact)`);
+  const brickBuf = fs.readFileSync(brickPath);
+  const parsed = parseBrickMap(brickBuf);
+  assert.deepEqual(parsed.res, [32, 32, 32]);
+  assert.equal(parsed.brickSize, 4);
+  assert.equal(parsed.mode, 'blue');
+  assert.ok(parsed.activeBricks > 0);
+  const mapBvh = buildBrickBVHFromMap(parsed);
+  assert.equal(mapBvh.activeBricks, parsed.activeBricks);
+  assert.ok(mapBvh.nodeCount > 0);
+  console.log(`   OK (32^3 FP16 bake in ${stats.ms.total.toFixed(1)} ms, 200/200 exact, ${parsed.activeBricks} tight 4^3 bricks -> ${mapBvh.nodeCount} BVH nodes)`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
+
+console.log('7. Testing src/sdf-bricks.js (EG 2023 tight voxel/brick AABBs & SAH Brick-BVH2)...');
+// Flat plane x = 0.25 inside unit voxel: s = x - 0.25
+const planeBox = computeTightVoxelAABB(-0.25, 0.75, -0.25, 0.75, -0.25, 0.75, -0.25, 0.75);
+assert.ok(planeBox && Math.abs(planeBox[0] - 0.25) < 1e-6 && Math.abs(planeBox[3] - 0.25) < 1e-6);
+assert.equal(planeBox[1], 0); assert.equal(planeBox[4], 1);
+assert.equal(planeBox[2], 0); assert.equal(planeBox[5], 1);
+// Exact zero on x = 0 face (Eq. 3 initialization avoids 0/0 division)
+const zeroFaceBox = computeTightVoxelAABB(0, 1, 0, 1, 0, 1, 0, 1);
+assert.deepEqual(zeroFaceBox, [0, 0, 0, 0, 1, 1]);
+// Empty strictly positive voxel
+assert.equal(computeTightVoxelAABB(1, 2, 1, 2, 1, 2, 1, 2), null);
+
+const brRed = computeTightBrickAABBs(tex.data, ATRIUM_SDF_DIMS, ATRIUM_SDF_MIN, ATRIUM_SDF_SPAN, { brickSize: 4, mode: 'red' });
+const brGreen = computeTightBrickAABBs(tex.data, ATRIUM_SDF_DIMS, ATRIUM_SDF_MIN, ATRIUM_SDF_SPAN, { brickSize: 4, mode: 'green' });
+const brBlue = buildTightBrickBVH(tex.data, ATRIUM_SDF_DIMS, ATRIUM_SDF_MIN, ATRIUM_SDF_SPAN, { brickSize: 4, mode: 'blue' });
+const brLip = computeTightBrickAABBs(tex.data, ATRIUM_SDF_DIMS, ATRIUM_SDF_MIN, ATRIUM_SDF_SPAN, { brickSize: 4, mode: 'lipschitz' });
+assert.equal(brRed.occupied.count, brGreen.occupied.count);
+assert.equal(brGreen.occupied.count, brBlue.occupied.count);
+assert.ok(brBlue.stats.tightArea < brGreen.stats.tightArea && brGreen.stats.tightArea < brRed.stats.tightArea);
+assert.ok(brBlue.stats.tightVol < brGreen.stats.tightVol && brGreen.stats.tightVol < brRed.stats.tightVol);
+assert.ok(brLip.occupied.count >= brBlue.occupied.count);
+assert.ok(brBlue.nodeCount > 0);
+assert.equal(shouldUseBrickBVH([96, 96, 64], [8, 8, 5.333]), false);
+assert.equal(shouldUseBrickBVH([112, 112, 56], [13, 13, 6.5]), false);
+assert.equal(shouldUseBrickBVH([256, 176, 80], [26, 18, 8]), true);
+console.log(`   OK (Atrium 4^3: ${brBlue.occupied.count} occ bricks, Green area -${brGreen.stats.areaReductionPct.toFixed(1)}%, Blue area -${brBlue.stats.areaReductionPct.toFixed(1)}%, vol -${brBlue.stats.volReductionPct.toFixed(1)}%, BVH ${brBlue.nodeCount} nodes)`);
 
 console.log('\nAll package Node tests PASSED!');

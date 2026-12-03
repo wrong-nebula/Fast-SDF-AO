@@ -31,7 +31,9 @@ Options:
   --f16                    Write IEEE-754 binary16 (half-float, 2 bytes/voxel)
   --clip D                 Clamp distances to [-D, +D] (default: 1.5)
   --reach R                Skip resolving voxels beyond R + 1 voxel diagonal
-  --brick-out FILE         Write 2-level sparse narrow-band 8^3 brick map
+  --brick-out FILE         Write 2-level sparse brick map with tight per-brick AABBs (EG 2023)
+  --brick-size B           Brick edge length in dual voxels for --brick-out (default: 8)
+  --brick-mode MODE        Tight AABB mode: blue (EG 2023 trilinear), green (occupancy), lipschitz
   --threads N              Worker thread count (default: all cores)
   --block B                Lipschitz culling block size (default: 8, 0 disables)
   --validate K             Brute-force verify K random voxels after baking (exits 1 on mismatch)

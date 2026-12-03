@@ -25,7 +25,8 @@
     ".": "./src/index.js",
     "./contact-bvh": "./contact-bvh.js",
     "./tsl": "./src/tsl.js",
-    "./webgpu": "./src/webgpu.js"
+    "./webgpu": "./src/webgpu.js",
+    "./sdf-bricks": "./src/sdf-bricks.js"
   },
   "bin": {
     "bake-sdf": "./bin/bake-sdf.mjs"

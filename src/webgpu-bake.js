@@ -235,9 +235,156 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-const pipelineCache = new WeakMap();
+export const BAKE_TIGHT_BRICKS_WGSL = /* wgsl */`
+// Computes Hansson-Soderlund & Akenine-Moller (Eurographics 2023) Section 2 & 3 tight brick AABBs
+// directly from the GPU-baked FP16 SDF buffer (zero CPU readback).
+// Output: 1 vec2<u32> per brick (8 B):
+//   w0 = qLoX | (qLoY << 8) | (qLoZ << 16) | (qHiX << 24)   (8-bit quantized local [0, 1], loX > hiX = empty)
+//   w1 = qHiY | (qHiZ << 8) | (dSafeMm << 16)               (conservative empty-brick skip distance in mm)
+struct BrickBakeU {
+  sdfDims: vec4<u32>,    // x=nx, y=ny, z=nz, w=rowU32Stride
+  brickDims: vec4<u32>,  // x=nbx, y=nby, z=nbz, w=B (brick size in dual cells)
+  voxStep: vec4<f32>,    // xyz=voxel size, w=mode (0=blue EG2023, 1=green occupancy, 2=lipschitz)
+};
 
-export async function bakeSDFOnGPU(device, globalBvh, { sdfMin, sdfSpan, sdfDims, clip = 1.5 }) {
+@group(0) @binding(0) var<uniform> u: BrickBakeU;
+@group(0) @binding(1) var<storage, read> halfPairs: array<u32>;
+@group(0) @binding(2) var<storage, read_write> outBricks: array<vec2<u32>>;
+
+fn loadSdf(x: u32, y: u32, z: u32) -> f32 {
+  let idx = (z * u.sdfDims.y + y) * u.sdfDims.w + (x >> 1u);
+  let pair = unpack2x16float(halfPairs[idx]);
+  return select(pair.x, pair.y, (x & 1u) != 0u);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let nbx = u.brickDims.x;
+  let nby = u.brickDims.y;
+  let nbz = u.brickDims.z;
+  if (gid.x >= nbx || gid.y >= nby || gid.z >= nbz) { return; }
+
+  let B = u.brickDims.w;
+  let cxN = u.sdfDims.x - 1u;
+  let cyN = u.sdfDims.y - 1u;
+  let czN = u.sdfDims.z - 1u;
+  let x0 = gid.x * B; let x1 = min(cxN, x0 + B);
+  let y0 = gid.y * B; let y1 = min(cyN, y0 + B);
+  let z0 = gid.z * B; let z1 = min(czN, z0 + B);
+
+  let mode = u32(round(u.voxStep.w));
+  let vox = u.voxStep.xyz;
+  let halfDiag = 0.5 * length(vox);
+  let eps16 = 0.002;
+  let epsSafe = halfDiag + eps16;
+  let rYZ = 0.5 * length(vox.yz);
+  let rXZ = 0.5 * length(vox.xz);
+  let rXY = 0.5 * length(vox.xy);
+
+  var bLo = vec3<f32>(1e9);
+  var bHi = vec3<f32>(-1e9);
+  var minSdf = 1e9;
+
+  for (var cz = z0; cz < z1; cz++) {
+    for (var cy = y0; cy < y1; cy++) {
+      for (var cx = x0; cx < x1; cx++) {
+        let s000 = loadSdf(cx, cy, cz);
+        let s100 = loadSdf(cx + 1u, cy, cz);
+        let s010 = loadSdf(cx, cy + 1u, cz);
+        let s110 = loadSdf(cx + 1u, cy + 1u, cz);
+        let s001 = loadSdf(cx, cy, cz + 1u);
+        let s101 = loadSdf(cx + 1u, cy, cz + 1u);
+        let s011 = loadSdf(cx, cy + 1u, cz + 1u);
+        let s111 = loadSdf(cx + 1u, cy + 1u, cz + 1u);
+
+        let sMin = min(min(min(s000, s100), min(s010, s110)), min(min(s001, s101), min(s011, s111)));
+        let sMax = max(max(max(s000, s100), max(s010, s110)), max(max(s001, s101), max(s011, s111)));
+        minSdf = min(minSdf, sMin);
+
+        var lo = vec3<f32>(0.0);
+        var hi = vec3<f32>(1.0);
+        if (mode == 2u) {
+          if (sMin > epsSafe || sMax < -epsSafe) { continue; }
+          let x0Mn = min(min(s000, s010), min(s001, s011)); let x0Mx = max(max(s000, s010), max(s001, s011));
+          let x1Mn = min(min(s100, s110), min(s101, s111)); let x1Mx = max(max(s100, s110), max(s101, s111));
+          let y0Mn = min(min(s000, s100), min(s001, s101)); let y0Mx = max(max(s000, s100), max(s001, s101));
+          let y1Mn = min(min(s010, s110), min(s011, s111)); let y1Mx = max(max(s010, s110), max(s011, s111));
+          let z0Mn = min(min(s000, s100), min(s010, s110)); let z0Mx = max(max(s000, s100), max(s010, s110));
+          let z1Mn = min(min(s001, s101), min(s011, s111)); let z1Mx = max(max(s001, s101), max(s011, s111));
+          let cX0 = select(select(0.0, max(0.0, -x0Mx - eps16), x0Mx < 0.0), max(0.0, x0Mn - eps16), x0Mn > 0.0);
+          let cX1 = select(select(0.0, max(0.0, -x1Mx - eps16), x1Mx < 0.0), max(0.0, x1Mn - eps16), x1Mn > 0.0);
+          let cY0 = select(select(0.0, max(0.0, -y0Mx - eps16), y0Mx < 0.0), max(0.0, y0Mn - eps16), y0Mn > 0.0);
+          let cY1 = select(select(0.0, max(0.0, -y1Mx - eps16), y1Mx < 0.0), max(0.0, y1Mn - eps16), y1Mn > 0.0);
+          let cZ0 = select(select(0.0, max(0.0, -z0Mx - eps16), z0Mx < 0.0), max(0.0, z0Mn - eps16), z0Mn > 0.0);
+          let cZ1 = select(select(0.0, max(0.0, -z1Mx - eps16), z1Mx < 0.0), max(0.0, z1Mn - eps16), z1Mn > 0.0);
+          lo = vec3<f32>(
+            select(0.0, min(1.0, sqrt(max(0.0, cX0 * cX0 - rYZ * rYZ)) / vox.x), cX0 > rYZ),
+            select(0.0, min(1.0, sqrt(max(0.0, cY0 * cY0 - rXZ * rXZ)) / vox.y), cY0 > rXZ),
+            select(0.0, min(1.0, sqrt(max(0.0, cZ0 * cZ0 - rXY * rXY)) / vox.z), cZ0 > rXY),
+          );
+          hi = vec3<f32>(
+            select(1.0, max(0.0, 1.0 - sqrt(max(0.0, cX1 * cX1 - rYZ * rYZ)) / vox.x), cX1 > rYZ),
+            select(1.0, max(0.0, 1.0 - sqrt(max(0.0, cY1 * cY1 - rXZ * rXZ)) / vox.y), cY1 > rXZ),
+            select(1.0, max(0.0, 1.0 - sqrt(max(0.0, cZ1 * cZ1 - rXY * rXY)) / vox.z), cZ1 > rXY),
+          );
+          if (any(lo > hi)) { continue; }
+        } else {
+          if (sMin > 0.0 || sMax < 0.0) { continue; }
+          if (mode == 0u) {
+            // Exact Hansson-Soderlund & Akenine-Moller (EG 2023) Section 2: Eq. (3) + Eq. (2)
+            lo = vec3<f32>(
+              select(1.0, 0.0, s000 == 0.0 || s010 == 0.0 || s001 == 0.0 || s011 == 0.0),
+              select(1.0, 0.0, s000 == 0.0 || s100 == 0.0 || s001 == 0.0 || s101 == 0.0),
+              select(1.0, 0.0, s000 == 0.0 || s100 == 0.0 || s010 == 0.0 || s110 == 0.0),
+            );
+            hi = vec3<f32>(
+              select(0.0, 1.0, s100 == 0.0 || s110 == 0.0 || s101 == 0.0 || s111 == 0.0),
+              select(0.0, 1.0, s010 == 0.0 || s110 == 0.0 || s011 == 0.0 || s111 == 0.0),
+              select(0.0, 1.0, s001 == 0.0 || s101 == 0.0 || s011 == 0.0 || s111 == 0.0),
+            );
+            // 4 x-edges
+            if (s000 * s100 <= 0.0 && s000 != s100) { let p = vec3<f32>(s000 / (s000 - s100), 0.0, 0.0); lo = min(lo, p); hi = max(hi, p); }
+            if (s010 * s110 <= 0.0 && s010 != s110) { let p = vec3<f32>(s010 / (s010 - s110), 1.0, 0.0); lo = min(lo, p); hi = max(hi, p); }
+            if (s001 * s101 <= 0.0 && s001 != s101) { let p = vec3<f32>(s001 / (s001 - s101), 0.0, 1.0); lo = min(lo, p); hi = max(hi, p); }
+            if (s011 * s111 <= 0.0 && s011 != s111) { let p = vec3<f32>(s011 / (s011 - s111), 1.0, 1.0); lo = min(lo, p); hi = max(hi, p); }
+            // 4 y-edges
+            if (s000 * s010 <= 0.0 && s000 != s010) { let p = vec3<f32>(0.0, s000 / (s000 - s010), 0.0); lo = min(lo, p); hi = max(hi, p); }
+            if (s100 * s110 <= 0.0 && s100 != s110) { let p = vec3<f32>(1.0, s100 / (s100 - s110), 0.0); lo = min(lo, p); hi = max(hi, p); }
+            if (s001 * s011 <= 0.0 && s001 != s011) { let p = vec3<f32>(0.0, s001 / (s001 - s011), 1.0); lo = min(lo, p); hi = max(hi, p); }
+            if (s101 * s111 <= 0.0 && s101 != s111) { let p = vec3<f32>(1.0, s101 / (s101 - s111), 1.0); lo = min(lo, p); hi = max(hi, p); }
+            // 4 z-edges
+            if (s000 * s001 <= 0.0 && s000 != s001) { let p = vec3<f32>(0.0, 0.0, s000 / (s000 - s001)); lo = min(lo, p); hi = max(hi, p); }
+            if (s100 * s101 <= 0.0 && s100 != s101) { let p = vec3<f32>(1.0, 0.0, s100 / (s100 - s101)); lo = min(lo, p); hi = max(hi, p); }
+            if (s010 * s011 <= 0.0 && s010 != s011) { let p = vec3<f32>(0.0, 1.0, s010 / (s010 - s011)); lo = min(lo, p); hi = max(hi, p); }
+            if (s110 * s111 <= 0.0 && s110 != s111) { let p = vec3<f32>(1.0, 1.0, s110 / (s110 - s111)); lo = min(lo, p); hi = max(hi, p); }
+            if (any(lo > hi)) { continue; }
+          }
+        }
+        let base = vec3<f32>(f32(cx - x0), f32(cy - y0), f32(cz - z0));
+        bLo = min(bLo, base + lo);
+        bHi = max(bHi, base + hi);
+      }
+    }
+  }
+
+  let bid = (gid.z * nby + gid.y) * nbx + gid.x;
+  if (bLo.x <= bHi.x) {
+    let ext = vec3<f32>(f32(x1 - x0), f32(y1 - y0), f32(z1 - z0));
+    let inv = vec3<f32>(255.0) / max(ext, vec3<f32>(1e-5));
+    let ql = vec3<u32>(clamp(floor(bLo * inv), vec3<f32>(0.0), vec3<f32>(255.0)));
+    let qh = max(ql, vec3<u32>(clamp(ceil(bHi * inv), vec3<f32>(0.0), vec3<f32>(255.0))));
+    outBricks[bid] = vec2<u32>(ql.x | (ql.y << 8u) | (ql.z << 16u) | (qh.x << 24u), qh.y | (qh.z << 8u));
+  } else {
+    let dMm = u32(clamp(floor(max(0.0, minSdf - epsSafe) * 1000.0), 0.0, 65535.0));
+    outBricks[bid] = vec2<u32>(255u, dMm << 16u);
+  }
+}
+`;
+
+const pipelineCache = new WeakMap();
+const brickPipeCache = new WeakMap();
+
+export async function bakeSDFOnGPU(device, globalBvh, { sdfMin, sdfSpan, sdfDims, clip = 1.5, tightBricks = false, brickSize = 4, brickMode = 'blue' }) {
   const t0 = performance.now();
   let pipe = pipelineCache.get(device);
   if (!pipe) {
@@ -293,6 +440,7 @@ export async function bakeSDFOnGPU(device, globalBvh, { sdfMin, sdfSpan, sdfDims
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   });
 
+  let brickBuf = null, brickUBuf = null, brickDims = null;
   const enc = device.createCommandEncoder();
   const pass = enc.beginComputePass();
   pass.setPipeline(pipe);
@@ -300,6 +448,41 @@ export async function bakeSDFOnGPU(device, globalBvh, { sdfMin, sdfSpan, sdfDims
   pass.dispatchWorkgroups(Math.ceil(Math.ceil(nx / 2) / 4), Math.ceil(ny / 4), Math.ceil(nz / 4));
   pass.end();
   enc.copyBufferToTexture({ buffer: outBuf, bytesPerRow, rowsPerImage: ny }, { texture: sdfTex }, [nx, ny, nz]);
+
+  if (tightBricks) {
+    let bPipe = brickPipeCache.get(device);
+    if (!bPipe) {
+      const bMod = device.createShaderModule({ code: BAKE_TIGHT_BRICKS_WGSL });
+      bPipe = device.createComputePipeline({ layout: 'auto', compute: { module: bMod, entryPoint: 'main' } });
+      brickPipeCache.set(device, bPipe);
+    }
+    const B = brickSize | 0;
+    const nbx = Math.ceil((nx - 1) / B), nby = Math.ceil((ny - 1) / B), nbz = Math.ceil((nz - 1) / B);
+    brickDims = [nbx, nby, nbz];
+    brickBuf = device.createBuffer({ size: Math.max(16, nbx * nby * nbz * 8), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const buData = new ArrayBuffer(48);
+    const buu = new Uint32Array(buData), buf = new Float32Array(buData);
+    buu.set([nx, ny, nz, rowU32Stride], 0);
+    buu.set([nbx, nby, nbz, B], 4);
+    const modeId = brickMode === 'green' ? 1 : (brickMode === 'lipschitz' ? 2 : 0);
+    buf.set([sdfSpan[0] / nx, sdfSpan[1] / ny, sdfSpan[2] / nz, modeId], 8);
+    brickUBuf = device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(brickUBuf, 0, buData);
+    const bBG = device.createBindGroup({
+      layout: bPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: brickUBuf } },
+        { binding: 1, resource: { buffer: outBuf } },
+        { binding: 2, resource: { buffer: brickBuf } },
+      ],
+    });
+    const bPass = enc.beginComputePass();
+    bPass.setPipeline(bPipe);
+    bPass.setBindGroup(0, bBG);
+    bPass.dispatchWorkgroups(Math.ceil(nbx / 4), Math.ceil(nby / 4), Math.ceil(nbz / 4));
+    bPass.end();
+  }
+
   device.queue.submit([enc.finish()]);
   await device.queue.onSubmittedWorkDone();
 
@@ -307,6 +490,9 @@ export async function bakeSDFOnGPU(device, globalBvh, { sdfMin, sdfSpan, sdfDims
   trisBuf.destroy();
   outBuf.destroy();
   uBuf.destroy();
+  if (brickUBuf) brickUBuf.destroy();
 
-  return { sdfTex, bakeMs: performance.now() - t0 };
+  return tightBricks
+    ? { sdfTex, brickBuf, brickDims, brickSize, bakeMs: performance.now() - t0 }
+    : { sdfTex, bakeMs: performance.now() - t0 };
 }
